@@ -1,0 +1,28 @@
+# ThinkMiles1 — Backend Python dependencies
+# Install with: pip install -r requirements.txt
+
+# ── Web framework ──────────────────────────────────────────
+fastapi
+uvicorn[standard]
+pydantic
+
+# ── Database ───────────────────────────────────────────────
+sqlalchemy
+pandas
+
+# ── Auth ───────────────────────────────────────────────────
+python-jose[cryptography]
+bcrypt
+
+# ── AI / LLM APIs ─────────────────────────────────────────
+anthropic          # Multi-agent orchestrator (Claude claude-sonnet-4-6)
+openai             # RAG generation (gpt-4o-mini) + embeddings (text-embedding-3-small)
+
+# ── Vector database ────────────────────────────────────────
+pinecone           # Pinecone vector DB client
+
+# ── Utilities ──────────────────────────────────────────────
+python-dotenv      # .env file loading
+requests           # HTTP requests
+beautifulsoup4     # Web scraping (ingestion scripts)
+lxml               # HTML parser for beautifulsoup4

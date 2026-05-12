@@ -1,0 +1,636 @@
+================================================================================
+         THINKMILES -- SYSTEM ARCHITECTURE
+         Award Travel Optimization Platform
+         Version 1.0 | Sem 4 Project
+================================================================================
+
+
+================================================================================
+OVERVIEW
+================================================================================
+
+ThinkMiles is a full-stack AI-powered award travel optimization platform.
+It helps users find the best-value airline award flights by analyzing their
+credit card reward point balances across American Express, Chase, and Citi,
+computing transfer paths to 22 airline programs, and ranking options by
+affordability and cents-per-point value.
+
+The system combines three AI layers:
+  1. A deterministic optimizer backed by SQLite (62,776 award price rows)
+  2. A Retrieval-Augmented Generation (RAG) pipeline backed by Pinecone
+     vector database (45,321 vectors across 2 namespaces)
+  3. A multi-agent orchestrator powered by Claude (claude-sonnet-4-6) with
+     5 specialist tools that plan, dispatch, and synthesize answers
+
+Users interact through a conversational chatbot with a 15-step guided state
+machine for flight searches and free-form follow-up questions handled by AI.
+
+
+================================================================================
+6-LAYER ARCHITECTURE
+================================================================================
+
++------------------------------------------------------------------------------+
+|  LAYER 1  |  FRONTEND (BROWSER)                                              |
+|           |  Next.js 16 + React 19 + Tailwind CSS v4                        |
+|           |                                                                  |
+|           |  /login          /home               /  (chatbot)                |
+|           |  Login /         Landing page        Conversational chatbot      |
+|           |  Register        Brand info          15-step state machine       |
+|           |  JWT issued      Stats & features    Guided flow + free follow-up|
+|           |  -> /home        CTA -> chatbot      localStorage persistence    |
+|           |                                                                  |
+|           |  middleware.ts                                                   |
+|           |  Intercepts all routes                                           |
+|           |  Checks JWT cookie "thinkmiles_token"                            |
+|           |  Redirects to /login if missing                                  |
+|           |                                                                  |
+|           |  260+ airport IATA name map                                      |
+|           |  Calendar + text date input                                      |
+|           |  TypeScript 5 strict types                                       |
++------------------------------------------------------------------------------+
+                                    |
+                           HTTP / REST (JSON)
+                           localhost:8000
+                                    |
++------------------------------------------------------------------------------+
+|  LAYER 2  |  API GATEWAY                                                     |
+|           |  FastAPI (Python) -- 14 REST Endpoints                          |
+|           |  Uvicorn ASGI server | Pydantic validation | dotenv auto-load   |
+|           |  JWT middleware | CORS | Global 500 error handler               |
+|           |                                                                  |
+|           |  AUTH                                                            |
+|           |    POST /auth/login          Returns JWT token                   |
+|           |    POST /auth/register       Create account + JWT                |
+|           |                                                                  |
+|           |  DATA                                                            |
+|           |    GET  /recommend           Route search (no balance)           |
+|           |    GET  /routes              Browse raw routes                   |
+|           |    GET  /transfer-partners   Card partner data                   |
+|           |    GET  /simulated-award-prices                                  |
+|           |                                                                  |
+|           |  OPTIMIZATION                                                    |
+|           |    POST /optimize-multi-card     Core optimizer [PRIMARY]        |
+|           |    POST /explain-optimization    NLG template explanation        |
+|           |                                                                  |
+|           |  AGENTS                                                          |
+|           |    POST /agent/orchestrate   Multi-agent Claude [PRIMARY AI]     |
+|           |    POST /agent/query         Rule-based orchestrator             |
+|           |    POST /agent/what-if       Scenario analysis                   |
+|           |                                                                  |
+|           |  KNOWLEDGE                                                       |
+|           |    POST /rag/query           Pinecone + GPT-4o-mini              |
+|           |    GET  /health              Status check                        |
++------------------------------------------------------------------------------+
+                                    |
+                         Python function calls
+                                    |
++------------------------------------------------------------------------------+
+|  LAYER 3  |  AGENT ORCHESTRATION                                             |
+|           |                                                                  |
+|  [A] MULTI-AGENT ORCHESTRATOR  (PRIMARY follow-up handler)                  |
+|      Model : claude-sonnet-4-6                                               |
+|      Tokens: 2,048 max | Loops: up to 6 tool-call rounds                    |
+|                                                                              |
+|      Claude reads trip context (origin, dest, cabin, balances),              |
+|      selects which specialist tools to invoke (can call multiple),           |
+|      executes them, and synthesizes a coherent final answer.                 |
+|                                                                              |
+|      5 SPECIALIST TOOLS:                                                     |
+|      +------------------+  +------------------+  +------------------+       |
+|      | search_routes    |  | optimize_cards   |  | query_knowledge  |       |
+|      | Search awards    |  | Rank by balance  |  | Pinecone RAG     |       |
+|      | without balances |  | + transfer ratios|  | Tips + routes    |       |
+|      +------------------+  +------------------+  +------------------+       |
+|      +------------------+  +------------------+                             |
+|      | analyze_what_if  |  | compute_points   |                             |
+|      | Cabin . Card     |  | _gap             |                             |
+|      | Compare . Filter |  | Affordability    |                             |
+|      +------------------+  +------------------+                             |
+|                                                                              |
+|      RESULT FLATTENING (4-pass priority):                                    |
+|        Pass 1: knowledge + points_gap (always safe)                         |
+|        Pass 2: analyze_what_if  [HIGHEST PRIORITY -- sets opt_results]      |
+|        Pass 3: optimize_cards   [fills only if not already set]             |
+|        Pass 4: search_routes    [final fallback]                             |
+|                                                                              |
+|  [B] RULE-BASED ORCHESTRATOR  (deterministic fallback)                      |
+|      Keyword intent routing -- 7 intents:                                    |
+|        optimize+explain | points_gap | transfer_partners                    |
+|        rules_lookup | recommend | explain | unknown                         |
+|                                                                              |
+|  [C] WHAT-IF AGENT  (scenario analysis)                                     |
+|      Regex-based parser detects:                                             |
+|        cabin_override  : economy | premium_economy | business | first       |
+|        use_only_card   : Amex | Chase | Citi                                 |
+|        compare_cards   : (Amex,Chase) | (Chase,Citi) | (Amex,Citi)          |
+|        objective       : lowest_points | best_value                          |
+|        affordable_only : boolean                                             |
+|      Fallback: get_recommendations() when optimizer returns 0 results       |
++------------------------------------------------------------------------------+
+                                    |
+                            Service calls
+                                    |
++------------------------------------------------------------------------------+
+|  LAYER 4  |  BUSINESS LOGIC SERVICES                                        |
+|           |                                                                  |
+|  [1] RECOMMENDATION SERVICE  (recommendation_service.py)                    |
+|      - Filters simulated_award_prices by origin/dest/cabin                  |
+|      - Optional card_program filter via transfer_partners join               |
+|      - Returns list sorted by simulated_points_required ASC                 |
+|                                                                              |
+|  [2] MULTI-CARD OPTIMIZER  (multi_card_optimizer_service.py) [CORE]         |
+|      Algorithm:                                                              |
+|        a. Load transfer partner map: card -> {airline: ratio}               |
+|        b. Query award prices for route/cabin                                 |
+|        c. For each (award_row x card_in_balances):                          |
+|             multiplier = parse_transfer_ratio(ratio_str)                    |
+|               e.g. "1:1.6" -> 0.625  "5:4" -> 1.25  "1:1" -> 1.0          |
+|             required_source_pts = ceil(airline_pts x multiplier)            |
+|             affordable = (required_source_pts <= user_balance)              |
+|             cents_per_point = cash_usd / required_source_pts                |
+|               (stored as dollars/pt; display x100 = cents/pt)              |
+|             rank_score = affordable_bonus(100)                              |
+|                        + points_efficiency(25)                              |
+|                        + value_score(25)                                    |
+|                        + seats_bonus(5)                                     |
+|                        capped at 150                                        |
+|        d. Deduplicate by (airline_program, card_program)                    |
+|             keep highest rank_score per pair                                |
+|        e. Sort: affordable DESC, rank_score DESC                            |
+|        f. Apply limit                                                       |
+|                                                                              |
+|  [3] EXPLANATION SERVICE  (explanation_service.py)                          |
+|      Template-based NLG -- 5 output fields:                                 |
+|        best_option_summary   | why_it_was_chosen | backup_option           |
+|        tradeoffs             | transfer_path_summary                       |
+|      Handles: affordable / unaffordable / empty results cases               |
+|                                                                              |
+|  [4] RAG SERVICE  (rag_service.py)                                          |
+|      Step 1: embed_text(query) -> 1536-dim vector via OpenAI                |
+|      Step 2: Pinecone query on namespace="knowledge" (top_k hits)           |
+|      Step 3: Pinecone query on namespace="routes"   (top_k hits)            |
+|      Step 4: Merge + sort by score DESC -> take top_k overall              |
+|      Step 5: Build context: "[Source 1] text\n\n[Source 2] text\n..."       |
+|      Step 6: GPT-4o-mini generates answer (temp=0.3, max_tokens=600)        |
+|      Step 7: Return {answer, sources[{score, text, metadata}]}              |
++------------------------------------------------------------------------------+
+                                    |
+                              Read / Write
+                                    |
++------------------------------------------------------------------------------+
+|  LAYER 5  |  DATA STORES                                                    |
+|           |                                                                  |
+|  [A] SQLITE DATABASE  (backend/app/db/thinkmiles.db)                        |
+|                                                                              |
+|      TABLE: simulated_award_prices  (62,776 rows)                           |
+|        origin | destination | airline_name | airline_program                |
+|        cabin_class | simulated_points_required                              |
+|        estimated_cash_price_usd | seats_available                          |
+|        Coverage: 11,309 routes x 22 airlines x 4 cabin classes             |
+|                                                                              |
+|      TABLE: transfer_partners  (95 rows)                                    |
+|        card_program | canonical_partner_name | partner_type                 |
+|        transfer_ratio | notes                                               |
+|        Amex: 17 partners | Chase: 10 | Citi: 15                             |
+|                                                                              |
+|      TABLE: routes  (67K+ rows -- OpenFlights)                              |
+|        airline_code | origin_airport | destination_airport | stops          |
+|                                                                              |
+|      TABLE: airports  (7K+ rows) | TABLE: airlines  (6K+ rows)              |
+|                                                                              |
+|      TABLE: users  (auth only)                                               |
+|        username | hashed_password (bcrypt) | email                          |
+|        Demo user: username=demo, password=demo123                           |
+|                                                                              |
+|  [B] PINECONE VECTOR DATABASE  (Index: "thinkmiles")                        |
+|      Cloud: AWS us-east-1 | Serverless | Metric: cosine | Dim: 1536        |
+|      Total vectors: 45,321                                                  |
+|                                                                              |
+|      Namespace: "knowledge"  (85 vectors)                                   |
+|        - Transfer partner docs (73): one per card->airline relationship     |
+|        - Card program summaries (4): one per Amex/Chase/Citi               |
+|        - AI strategy tips (8): generated by GPT-4o-mini from CSV data      |
+|                                                                              |
+|      Namespace: "routes"  (45,236 vectors)                                  |
+|        - Route+cabin award summaries                                        |
+|        - id: route_{origin}_{dest}_{cabin}                                  |
+|        - text: "Award flights from JFK to LHR in Business: ..."            |
+|                                                                              |
+|  [C] CSV DATA FILES  (data/processed/)                                      |
+|      simulated_award_prices.csv    -- seeded to SQLite                      |
+|      transfer_partners_normalized.csv -- seeded to SQLite + Pinecone       |
+|      Ingestion: seed_loader.py -> SQLite | rag/ingestion.py -> Pinecone    |
++------------------------------------------------------------------------------+
+                                    |
+                      External API calls (HTTPS)
+                                    |
++------------------------------------------------------------------------------+
+|  LAYER 6  |  EXTERNAL AI APIS                                                |
+|           |                                                                  |
+|  [A] ANTHROPIC CLAUDE API                                                    |
+|      Model    : claude-sonnet-4-6                                            |
+|      Protocol : Tool use (structured JSON tool definitions)                  |
+|      SDK      : anthropic 0.97.0                                             |
+|      Used by  : Multi-Agent Orchestrator (Layer 3A)                         |
+|      Purpose  : Planning which tools to call, synthesizing final answers    |
+|      Config   : ANTHROPIC_API_KEY env var                                   |
+|                                                                              |
+|  [B] OPENAI API                                                              |
+|      Embeddings model : text-embedding-3-small (1536 dimensions)            |
+|      Generation model : gpt-4o-mini                                         |
+|      SDK              : openai 2.32.0                                        |
+|      Used by          : RAG Service (Layer 4D)                              |
+|      Purpose          : Embed queries for Pinecone | Generate RAG answers   |
+|      Also used for    : One-time knowledge generation (ingestion.py)        |
+|      Config           : OPENAI_API_KEY env var                              |
++------------------------------------------------------------------------------+
+
+
+================================================================================
+AUTHENTICATION FLOW
+================================================================================
+
+  1. User submits credentials -> POST /auth/login
+  2. FastAPI verifies bcrypt hash (verify_password)
+  3. JWT created: {sub: username, exp: now+24h}, signed HS256
+  4. Token returned -> stored in cookie "thinkmiles_token"
+     (path=/, max-age=86400, SameSite=Lax)
+  5. Username stored in localStorage["thinkmiles_user"]
+  6. All subsequent page loads checked by Next.js middleware
+  7. Cookie missing -> redirect to /login
+  8. Cookie present -> allow route
+
+
+================================================================================
+PRIMARY USER JOURNEY (Flight Search)
+================================================================================
+
+  Browser                  FastAPI              Services             Data
+     |                        |                     |                  |
+     | 1. Complete chatbot     |                     |                  |
+     |    guided flow          |                     |                  |
+     |    (origin, dest,       |                     |                  |
+     |     cabin, cards,       |                     |                  |
+     |     balances)           |                     |                  |
+     |                        |                     |                  |
+     | 2. POST /optimize-multi-card                  |                  |
+     |----------------------->|                     |                  |
+     |                        | optimize_multi_card()|                  |
+     |                        |-------------------->|                  |
+     |                        |                     | Load partners -> |
+     |                        |                     | Load prices ----> |
+     |                        |                     | Compute ratios   |
+     |                        |                     | Rank + dedup     |
+     |<-- list[ResultItem] ---|<--------------------|                  |
+     |                        |                     |                  |
+     | 3. POST /explain-optimization                 |                  |
+     |----------------------->|                     |                  |
+     |<-- ExplainResponse ----|<--------------------|                  |
+     |                        |                     |                  |
+     | 4. Render flight cards + AI explanation       |                  |
+     | 5. User enters "follow_up" state              |                  |
+
+
+================================================================================
+FOLLOW-UP AI AGENT JOURNEY
+================================================================================
+
+  Browser         FastAPI        Claude API         Tools           Data
+     |                |               |                |               |
+     | Follow-up msg  |               |                |               |
+     | (client-side   |               |                |               |
+     |  instant for   |               |                |               |
+     |  show more /   |               |                |               |
+     |  new search /  |               |                |               |
+     |  points gap)   |               |                |               |
+     |                |               |                |               |
+     | POST /agent/orchestrate        |                |               |
+     |--------------->|               |                |               |
+     |                | Build context |                |               |
+     |                |-------------->|                |               |
+     |                |               | Select tools   |               |
+     |                |               |--------------->|               |
+     |                |               |                | Execute tools |
+     |                |               |                |-------------->|
+     |                |               |<-- results ----|               |
+     |                |               | Write answer   |               |
+     |                |<-- response --|                |               |
+     |                | Flatten (4-pass priority)      |               |
+     |<-- {answer,    |               |                |               |
+     |     results,   |               |                |               |
+     |     tools} ----|               |                |               |
+     | Render: text + |               |                |               |
+     | cards + trace  |               |                |               |
+
+
+================================================================================
+RAG PIPELINE FLOW
+================================================================================
+
+  RAG Service          OpenAI              Pinecone
+      |                   |                    |
+      | 1. Receive query   |                    |
+      | 2. embed_text(q)  |                    |
+      |------------------>|                    |
+      |<-- vector[1536] --|                    |
+      |                   |                    |
+      | 3. Query knowledge namespace           |
+      |---------------------------------------->
+      |<-- top-k hits (score, text, metadata) -|
+      |                                        |
+      | 4. Query routes namespace              |
+      |---------------------------------------->
+      |<-- top-k hits -------------------------|
+      |                                        |
+      | 5. Merge + sort by score DESC          |
+      | 6. Build context string                |
+      |                   |                    |
+      | 7. GPT-4o-mini generate               |
+      |------------------>|                    |
+      |<-- answer --------|                    |
+      |                   |                    |
+      | 8. Return {answer, sources}            |
+
+
+================================================================================
+CHATBOT STATE MACHINE (15 STATES)
+================================================================================
+
+  greeting
+    |-- route + cabin + cards known ---------> searching
+    |-- route + cabin detected --------------> collect_depart_date
+    |-- route only detected -----------------> collect_cabin
+    |-- origin only -------------------------> collect_destination
+    |-- destination only --------------------> collect_origin
+    |-- nothing detected --------------------> collect_route
+
+  collect_route
+    |-- both airports parsed ----------------> collect_depart_date
+    |-- origin only -------------------------> collect_destination
+    |-- destination only --------------------> collect_origin
+    |-- neither -----------------------------> collect_route (re-prompt)
+
+  collect_origin     ----(resolved)----------> collect_destination
+  collect_destination ----(resolved)----------> collect_depart_date
+
+  collect_depart_date --(calendar or text)---> collect_return_date
+  collect_return_date --(date or "one way")---> collect_cabin
+
+  collect_cabin  --(button selected)----------> collect_cards
+  collect_cards  --(confirmed)----------------> collect_miles_{first_card}
+
+  collect_miles_amex / collect_miles_chase / collect_miles_citi
+    |-- more cards needed -------------------> collect_miles_{next_card}
+    |-- all cards collected -----------------> searching
+
+  searching
+    |-- results found -----------------------> results
+    |-- no results --------------------------> collect_origin
+
+  results  --(auto 600ms delay)-------------> follow_up
+
+  follow_up
+    |-- wantsNewSearch() -------------------> collect_origin (keep cards)
+    |-- wantsMoreResults() -----------------> follow_up (paginate cache)
+    |-- isPointsGapQuery() -----------------> follow_up (client-side)
+    |-- any other message ------------------> POST /agent/orchestrate
+                                               -> follow_up
+
+  retry_cabin --(cabin selected)-------------> searching
+
+
+================================================================================
+MODULE STRUCTURE
+================================================================================
+
+  ThinkMiles1/
+  |
+  |-- backend/
+  |   |-- app/
+  |   |   |-- main.py                      FastAPI app + all 14 endpoints
+  |   |   |-- auth.py                      JWT + bcrypt auth utilities
+  |   |   |
+  |   |   |-- agents/
+  |   |   |   |-- multi_agent_orchestrator.py   Claude tool-use (PRIMARY)
+  |   |   |   |-- orchestrator_agent.py         Rule-based orchestrator
+  |   |   |   |-- what_if_agent.py              Scenario parser + executor
+  |   |   |   |-- tool_registry.py              Tool function registry
+  |   |   |
+  |   |   |-- services/
+  |   |   |   |-- multi_card_optimizer_service.py   Core optimizer [CRITICAL]
+  |   |   |   |-- recommendation_service.py         Route search
+  |   |   |   |-- explanation_service.py            Template NLG
+  |   |   |
+  |   |   |-- rag/
+  |   |   |   |-- rag_service.py          Query pipeline (embed+retrieve+gen)
+  |   |   |   |-- pinecone_client.py      Pinecone connection + index setup
+  |   |   |   |-- embedder.py             OpenAI embedding wrapper
+  |   |   |   |-- knowledge_generator.py  Generate docs from CSV data
+  |   |   |   |-- ingestion.py            One-time Pinecone upsert script
+  |   |   |
+  |   |   |-- ingestion/
+  |   |   |   |-- seed_loader.py                SQLAlchemy models + DB engine
+  |   |   |   |-- award_pricing_simulator.py    Generates award prices
+  |   |   |   |-- normalize_transfer_partners.py Cleans partner CSV
+  |   |   |
+  |   |   |-- schemas/
+  |   |   |   |-- agent_query.py          AgentQueryRequest / Response types
+  |   |   |
+  |   |   |-- db/
+  |   |       |-- thinkmiles.db           SQLite database file
+  |   |
+  |   |-- tests/
+  |   |   |-- test_agents_full.py            30 tests (all agents)
+  |   |   |-- test_followup_scenarios.py     24 tests (follow-up queries)
+  |   |   |-- test_real_user_scenarios.py    58 tests (real user journeys)
+  |   |
+  |   |-- requirements.txt               Python dependencies
+  |   |-- venv/                          Python virtual environment
+  |
+  |-- frontend/
+  |   |-- src/
+  |   |   |-- app/
+  |   |   |   |-- page.tsx               Chatbot (state machine + all UI)
+  |   |   |   |-- home/page.tsx          Landing page
+  |   |   |   |-- login/page.tsx         Auth page
+  |   |   |   |-- layout.tsx             Root layout
+  |   |   |
+  |   |   |-- lib/
+  |   |   |   |-- api.ts                 All API call functions
+  |   |   |   |-- thinkmiles.ts          TypeScript types + constants
+  |   |   |
+  |   |   |-- middleware.ts              JWT route protection
+  |   |
+  |   |-- package.json                   Node.js dependencies
+  |
+  |-- data/
+  |   |-- processed/
+  |   |   |-- simulated_award_prices.csv         62,776 rows
+  |   |   |-- transfer_partners_normalized.csv   95 rows
+  |   |-- raw/
+  |       |-- openflights_routes.csv             Raw route data
+  |
+  |-- docs/
+  |   |-- Architecture.txt              This document
+  |   |-- HLD.txt                       High Level Design (541 lines)
+  |   |-- LLD.txt                       Low Level Design (1,249 lines)
+  |   |-- architecture_diagram.html     Visual browser diagram
+  |
+  |-- .env                              API keys + configuration
+  |-- README.md
+
+
+================================================================================
+TECHNOLOGY STACK
+================================================================================
+
+  BACKEND
+    Language          Python 3.11+
+    Framework         FastAPI 0.136.0
+    ASGI Server       Uvicorn 0.45.0
+    ORM               SQLAlchemy 2.0.49
+    Database          SQLite (thinkmiles.db)
+    Validation        Pydantic 2.13.3
+    Auth              python-jose 3.5.0 (JWT HS256) + bcrypt 5.0.0
+    Claude SDK        anthropic 0.97.0
+    OpenAI SDK        openai 2.32.0
+    Vector DB SDK     pinecone 8.1.2
+    Config            python-dotenv 1.2.2
+    Data Processing   pandas 3.0.2
+
+  FRONTEND
+    Language          TypeScript 5.x
+    Framework         Next.js 16.2.1 (App Router)
+    UI Library        React 19.2.4
+    Styling           Tailwind CSS 4.x
+    Build             Turbopack
+
+  AI / DATA
+    Orchestration     Claude claude-sonnet-4-6 (tool use, 6-loop max)
+    Embeddings        text-embedding-3-small (1536-dim, OpenAI)
+    RAG Generation    gpt-4o-mini (temp=0.3, max_tokens=600)
+    Vector Store      Pinecone serverless (AWS us-east-1, cosine)
+    Primary DB        SQLite -- 62,776 award prices, 95 transfer partners
+
+
+================================================================================
+ENVIRONMENT VARIABLES
+================================================================================
+
+  Variable                 Required   Description
+  ----------------------   --------   -----------------------------------------
+  ANTHROPIC_API_KEY        YES        Claude API (multi-agent orchestrator)
+  OPENAI_API_KEY           YES        OpenAI (embeddings + RAG generation)
+  PINECONE_API_KEY         YES        Pinecone vector DB
+  PINECONE_INDEX_NAME      NO         Default: "thinkmiles"
+  JWT_SECRET_KEY           NO         Default: built-in dev secret (change prod)
+  NEXT_PUBLIC_API_BASE_URL NO         Default: "http://localhost:8000"
+
+
+================================================================================
+HOW TO RUN
+================================================================================
+
+  Prerequisites: Python 3.11-3.12, Node.js 18+
+
+  Backend:
+    cd backend
+    python -m venv venv
+    venv\Scripts\activate          (Windows)
+    pip install -r requirements.txt
+    venv\Scripts\uvicorn app.main:app --reload
+
+  Frontend:
+    cd frontend
+    npm install
+    npm run dev
+
+  Access:
+    App       http://localhost:3000
+    API       http://localhost:8000
+    API Docs  http://localhost:8000/docs
+
+  Demo: username=demo  password=demo123
+
+  Note: Pinecone index already has 45,321 vectors -- no re-ingestion needed.
+        Copy thinkmiles.db with the project (contains all route data).
+
+
+================================================================================
+TEST SUITE
+================================================================================
+
+  File                             Tests   Scope
+  ----------------------------     -----   ------------------------------------
+  test_agents_full.py                30    DB, optimizer, explanation,
+                                           what-if, orchestrators, RAG, agents
+  test_followup_scenarios.py         24    RAG, what-if, orchestrator,
+                                           follow-up routing
+  test_real_user_scenarios.py        58    Full real-user journeys,
+                                           all cabin/card combinations
+  ----------------------------     -----
+  TOTAL                             112    All passing
+
+  Run from project root:
+    python -m backend.tests.test_agents_full
+    python -m backend.tests.test_followup_scenarios
+    python -m backend.tests.test_real_user_scenarios
+
+
+================================================================================
+KEY DESIGN DECISIONS
+================================================================================
+
+  1. SQLITE OVER POSTGRESQL
+     Zero-config for development. SQLAlchemy ORM means migration to
+     PostgreSQL requires only a connection string change.
+
+  2. RULE-BASED ORCHESTRATOR AS FALLBACK
+     If Anthropic API is unavailable, keyword routing handles common
+     intents deterministically, keeping the app functional.
+
+  3. TWO PINECONE NAMESPACES
+     "knowledge" (tips/partners) and "routes" (flight summaries) separated
+     so semantic search retrieves both types in a single Pinecone index.
+
+  4. CLIENT-SIDE PAGINATION
+     All search results cached in allResultsRef. "Show more" is instant
+     with no additional API call.
+
+  5. FLATTENING PRIORITY: analyze_what_if OVER optimize_cards
+     When Claude calls both tools, what-if results (cabin/card scenario
+     the user requested) are never overwritten by general optimization.
+     4-pass flattening enforces this priority order.
+
+  6. FALLBACK IN WHAT-IF AGENT
+     When optimizer returns 0 results (empty balances), falls back to
+     get_recommendations() and transforms results to OptimizeResultItem
+     format so flight cards always display.
+
+  7. CLEAN MESSAGE CONSTRUCTION FOR WHAT-IF PARSER
+     Parameters (cabin_override, use_only_card) build a minimal message
+     ("show me economy") instead of passing the verbose user sentence,
+     preventing false positives from stray cabin words like "instead of
+     business, show first class" triggering the wrong cabin detection.
+
+
+================================================================================
+PROJECT STATS
+================================================================================
+
+  Award price rows      62,776
+  Pinecone vectors      45,321
+  Airline programs      22
+  Card programs         3  (Amex, Chase, Citi)
+  Transfer partners     95
+  Airports mapped       260+
+  API endpoints         14
+  AI agent tools        5
+  State machine steps   15
+  Tests passing         112 / 112
+
+
+================================================================================
+END OF ARCHITECTURE DOCUMENT
+================================================================================

@@ -1,0 +1,1249 @@
+================================================================================
+         THINKMILES — LOW LEVEL DESIGN (LLD)
+         Award Travel Optimization Platform
+         Version 1.0 | Sem 4 Project
+================================================================================
+
+
+TABLE OF CONTENTS
+-----------------
+1.  Database Schema (SQLite)
+2.  Pinecone Vector Schema
+3.  API Specification (All 14 Endpoints)
+4.  Module Architecture
+5.  Multi-Card Optimizer — Detailed Algorithm
+6.  What-If Agent — Scenario Parser
+7.  Multi-Agent Orchestrator — Tool Definitions and Loop
+8.  RAG Pipeline — Step-by-Step
+9.  Rule-Based Orchestrator — Intent Routing
+10. Explanation Service — Template Engine
+11. Frontend State Machine (Chatbot)
+12. Frontend Component Tree
+13. Authentication — JWT Implementation
+14. Sequence Diagrams (Text-Based)
+15. Error Handling Strategy
+16. Configuration and Environment Variables
+
+
+================================================================================
+1. DATABASE SCHEMA (SQLite — thinkmiles.db)
+================================================================================
+
+File location: backend/app/db/thinkmiles.db
+ORM: SQLAlchemy 2.0 (declarative base)
+Engine: sqlite:///backend/app/db/thinkmiles.db
+
+--------------------------------------------------------------------------------
+TABLE: airports
+--------------------------------------------------------------------------------
+Column          Type          Nullable   Index   Constraint
+-----------     -----------   --------   -----   ----------
+id              INTEGER       NO         PK      PRIMARY KEY, AUTOINCREMENT
+iata_code       VARCHAR(10)   YES        YES
+icao_code       VARCHAR(10)   YES        YES
+name            VARCHAR(255)  YES
+city            VARCHAR(255)  YES
+country         VARCHAR(255)  YES
+latitude        FLOAT         YES
+longitude       FLOAT         YES
+timezone_utc    VARCHAR(50)   YES
+
+Row count: ~7,000+ (OpenFlights data)
+
+--------------------------------------------------------------------------------
+TABLE: airlines
+--------------------------------------------------------------------------------
+Column          Type          Nullable   Index   Constraint
+-----------     -----------   --------   -----   ----------
+id              INTEGER       NO         PK      PRIMARY KEY, AUTOINCREMENT
+iata_code       VARCHAR(10)   YES        YES
+icao_code       VARCHAR(10)   YES        YES
+name            VARCHAR(255)  YES
+country         VARCHAR(255)  YES
+active          VARCHAR(10)   YES
+
+Row count: ~6,000+ (OpenFlights data)
+
+--------------------------------------------------------------------------------
+TABLE: routes
+--------------------------------------------------------------------------------
+Column                Type          Nullable   Index   Constraint
+------------------    -----------   --------   -----   ----------
+id                    INTEGER       NO         PK      PRIMARY KEY, AUTOINCREMENT
+airline_code          VARCHAR(10)   YES        YES
+origin_airport        VARCHAR(10)   YES        YES
+destination_airport   VARCHAR(10)   YES        YES
+codeshare             VARCHAR(10)   YES
+stops                 INTEGER       YES
+equipment             VARCHAR(100)  YES
+
+Row count: ~67,000+ (OpenFlights routes)
+Used for: route validation and data ingestion base
+
+--------------------------------------------------------------------------------
+TABLE: transfer_partners
+--------------------------------------------------------------------------------
+Column                  Type          Nullable   Constraint
+--------------------    -----------   --------   ----------
+id                      INTEGER       NO         PRIMARY KEY, AUTOINCREMENT
+source_page             VARCHAR(500)  YES        URL of data source
+card_program            VARCHAR(100)  YES        "Amex" | "Chase" | "Citi"
+partner_name            VARCHAR(255)  YES        Raw partner name
+canonical_partner_name  VARCHAR(255)  YES        Normalized name (used as FK)
+partner_type            VARCHAR(50)   YES        "airline" | "hotel"
+transfer_ratio          VARCHAR(50)   YES        e.g. "1:1", "1:1.6", "5:4"
+notes                   VARCHAR(500)  YES        e.g. "instant transfers"
+
+Row count: 95
+Coverage: Amex (17 airline partners), Chase (10), Citi (15)
+
+Key query pattern:
+  SELECT LOWER(card_program), LOWER(canonical_partner_name), transfer_ratio
+  FROM transfer_partners
+  WHERE partner_type = 'airline'
+    AND canonical_partner_name IS NOT NULL
+
+--------------------------------------------------------------------------------
+TABLE: simulated_award_prices
+--------------------------------------------------------------------------------
+Column                    Type          Nullable   Index   Constraint
+------------------------  -----------   --------   -----   ----------
+id                        INTEGER       NO         PK      PRIMARY KEY, AUTOINCREMENT
+origin                    VARCHAR(10)   YES        YES     IATA code (uppercase)
+destination               VARCHAR(10)   YES        YES     IATA code (uppercase)
+airline_name              VARCHAR(255)  YES
+airline_program           VARCHAR(100)  YES
+cabin_class               VARCHAR(50)   YES                "economy" | "premium_economy"
+                                                           | "business" | "first"
+simulated_points_required INTEGER       YES
+estimated_cash_price_usd  FLOAT         YES
+seats_available           INTEGER       YES
+pricing_model_version     VARCHAR(20)   YES                "1.0"
+
+Row count: 62,776
+Generated by: backend/app/ingestion/award_pricing_simulator.py
+Coverage: 11,309 unique routes × 22 airline programs × up to 4 cabin classes
+
+Key query pattern:
+  SELECT * FROM simulated_award_prices
+  WHERE origin = :origin
+    AND destination = :destination
+    AND cabin_class = :cabin_class
+
+--------------------------------------------------------------------------------
+TABLE: users   (auth only)
+--------------------------------------------------------------------------------
+Column           Type          Nullable   Unique   Index   Constraint
+-----------      -----------   --------   ------   -----   ----------
+id               INTEGER       NO                  PK      PRIMARY KEY, AUTOINCREMENT
+username         VARCHAR(100)  NO         YES      YES
+email            VARCHAR(255)  YES        YES
+hashed_password  VARCHAR(255)  NO
+
+Created by: auth.create_auth_tables(engine) on FastAPI startup
+Demo user: username="demo", password="demo123" (seeded on startup)
+
+
+================================================================================
+2. PINECONE VECTOR SCHEMA
+================================================================================
+
+Index name    : thinkmiles
+Cloud         : AWS
+Region        : us-east-1
+Metric        : cosine
+Dimension     : 1536 (text-embedding-3-small output size)
+Total vectors : 45,321
+
+NAMESPACE: "knowledge"  (85 vectors)
+  Purpose: Award travel tips, transfer partner details, card summaries
+  Vector sources:
+    - Transfer partner docs (73): one per card→airline relationship
+      id format: "tp_{card_program}_{airline_program}"
+      metadata: {type, card_program, airline_program, transfer_ratio, text}
+
+    - Card summary docs (4): one per card program
+      id format: "card_summary_{card_program}"
+      metadata: {type, card_program, text}
+
+    - AI strategy tips (8): generated by GPT-4o-mini from data
+      id format: "tip_01" through "tip_08"
+      metadata: {type: "travel_tip", title, text}
+
+NAMESPACE: "routes"  (45,236 vectors)
+  Purpose: Award flight route+cabin summaries for semantic search
+  Vector sources:
+    - Route summary docs: one per (origin, destination, cabin_class) group
+      id format: "route_{origin}_{destination}_{cabin_class}"
+      metadata: {type: "route_summary", origin, destination, cabin_class, text}
+      text example: "Award flights from JFK to LHR in Business Class:
+                     American Airlines (American Airlines AAdvantage):
+                     150,000 points (≈$3,000 cash value, 2.0¢/pt)..."
+
+Document text stored in metadata field "text" for retrieval alongside vector.
+
+
+================================================================================
+3. API SPECIFICATION (ALL 14 ENDPOINTS)
+================================================================================
+
+Base URL: http://localhost:8000
+CORS: Allow all origins (development setting)
+Error format: {"detail": "message", "error": "exception_string"}
+
+--------------------------------------------------------------------------------
+GET /health
+--------------------------------------------------------------------------------
+Auth     : None
+Response : {"status": "ok"}
+
+--------------------------------------------------------------------------------
+POST /auth/register
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : {
+             "username": string (min_length=3),
+             "password": string (min_length=6),
+             "email":    string (optional)
+           }
+Response : {
+             "access_token": string (JWT),
+             "token_type":   "bearer",
+             "username":     string
+           }
+Errors   : 400 — username too short / password too short
+           409 — username already taken
+
+--------------------------------------------------------------------------------
+POST /auth/login
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : {
+             "username": string,
+             "password": string
+           }
+Response : {
+             "access_token": string (JWT),
+             "token_type":   "bearer",
+             "username":     string
+           }
+Errors   : 401 — invalid username or password
+
+--------------------------------------------------------------------------------
+GET /routes?limit=20
+--------------------------------------------------------------------------------
+Auth     : None
+Params   : limit (int, 1–1000, default 20)
+Response : list of {id, airline_code, origin_airport, destination_airport,
+                    codeshare, stops, equipment}
+
+--------------------------------------------------------------------------------
+GET /transfer-partners?limit=20
+--------------------------------------------------------------------------------
+Auth     : None
+Params   : limit (int, 1–1000, default 20)
+Response : list of {id, card_program, canonical_partner_name, partner_type,
+                    transfer_ratio, notes, ...}
+
+--------------------------------------------------------------------------------
+GET /simulated-award-prices?limit=20
+--------------------------------------------------------------------------------
+Auth     : None
+Params   : limit (int, 1–1000, default 20)
+Response : list of {id, origin, destination, airline_name, airline_program,
+                    cabin_class, simulated_points_required,
+                    estimated_cash_price_usd, seats_available, ...}
+
+--------------------------------------------------------------------------------
+GET /recommend?origin=JFK&destination=LHR&cabin_class=business
+--------------------------------------------------------------------------------
+Auth     : None
+Params   : origin        (string, required)
+           destination   (string, required)
+           cabin_class   (string, required)
+           card_program  (string, optional — Amex | Chase | Citi)
+           limit         (int, 1–1000, default 20)
+Response : list of {origin, destination, airline_name, airline_program,
+                    cabin_class, simulated_points_required,
+                    estimated_cash_price_usd, seats_available}
+Notes    : Returns empty list if no matching routes
+
+--------------------------------------------------------------------------------
+POST /optimize-multi-card
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : {
+             "origin":       string (min_length=1),
+             "destination":  string (min_length=1),
+             "cabin_class":  string ("economy"|"premium_economy"|
+                                     "business"|"first"),
+             "balances":     {card_program: points_int, ...},
+             "limit":        int (optional, 1–1000)
+           }
+Response : list of OptimizeMultiCardResultItem:
+           {
+             origin, destination, airline_name, airline_program,
+             cabin_class, card_program, transfer_ratio,
+             points_required:        int,   -- airline miles needed
+             required_source_points: int,   -- card points needed after ratio
+             available_points:       int,   -- user's balance for this card
+             affordable:             bool,  -- required <= available
+             estimated_cash_price_usd: float | null,
+             cents_per_point:        float, -- stored as dollars/point (×100 = ¢/pt)
+             seats_available:        int | null,
+             rank_score:             float  -- 0.0 to 150.0
+           }
+Notes    : Results sorted: affordable DESC, rank_score DESC
+           Returns [] if balances is empty
+
+--------------------------------------------------------------------------------
+POST /explain-optimization
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : {
+             "optimization_results": list[dict],
+             "user_request":         string,
+             "balances":             {card_program: int},
+             "mode":                 "template" | "llm"
+           }
+Response : {
+             "best_option_summary":  string,
+             "why_it_was_chosen":    string,
+             "backup_option":        string,
+             "tradeoffs":            string,
+             "transfer_path_summary": string
+           }
+
+--------------------------------------------------------------------------------
+POST /agent/query  (rule-based orchestrator)
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : AgentQueryRequest (see section below)
+Response : AgentQueryResponse (see section below)
+
+--------------------------------------------------------------------------------
+POST /agent/orchestrate  (multi-agent Claude orchestrator — PRIMARY)
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : AgentQueryRequest:
+           {
+             "message":     string (min_length=1),
+             "balances":    {card_program: int} (optional),
+             "origin":      string (optional),
+             "destination": string (optional),
+             "cabin_class": string (optional),
+             "limit":       int (optional, 1–1000)
+           }
+Response : AgentQueryResponse:
+           {
+             "interpreted_intent":  "multi_agent_orchestration",
+             "tools_used":          list[string],
+             "intermediate_results": {
+               "optimization_results": list[OptimizeResultItem] | null,
+               "explanation":          ExplainOptimization | null,
+               "affordable_count":     int,
+               "search_results":       list | null,
+               "knowledge_answer":     string | null,
+               "comparison":           dict | null,
+               "points_gap":           dict | null
+             },
+             "final_answer":        string
+           }
+
+--------------------------------------------------------------------------------
+POST /agent/what-if
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : {
+             "message":     string (min_length=1),
+             "balances":    {card_program: int} (required),
+             "origin":      string (min_length=1, required),
+             "destination": string (min_length=1, required),
+             "cabin_class": string (min_length=1, required),
+             "limit":       int (optional, 1–1000)
+           }
+Response : {
+             "detected_scenario": {types, use_only_card, cabin_override,
+                                   objective, affordable_only},
+             "modified_inputs":   {origin, destination, cabin_class, balances},
+             "tools_used":        list[string],
+             "results":           list[dict] | {card_a, card_b, comparison},
+             "explanation":       dict | {card_a: dict, card_b: dict}
+           }
+
+--------------------------------------------------------------------------------
+POST /rag/query
+--------------------------------------------------------------------------------
+Auth     : None
+Request  : {"query": string, "top_k": int (default 5)}
+Response : {
+             "answer":  string,
+             "sources": list[{
+               "score":    float (0.0–1.0),
+               "text":     string,
+               "metadata": {type, card_program?, airline_program?, ...}
+             }]
+           }
+
+
+================================================================================
+4. MODULE ARCHITECTURE
+================================================================================
+
+backend/
+  app/
+    main.py                       — FastAPI app, lifespan, all routes
+    auth.py                       — JWT, bcrypt, user CRUD
+    agents/
+      orchestrator_agent.py       — Rule-based keyword orchestrator
+      what_if_agent.py            — Scenario parser + what-if executor
+      multi_agent_orchestrator.py — Claude-based multi-tool orchestrator
+      tool_registry.py            — Tool function registry for rule-based agent
+    ingestion/
+      seed_loader.py              — SQLAlchemy models + DB engine factory
+      award_pricing_simulator.py  — Generates simulated_award_prices.csv
+      normalize_transfer_partners.py — Cleans transfer partner CSV
+    rag/
+      pinecone_client.py          — Pinecone connection + index creation
+      embedder.py                 — OpenAI text-embedding-3-small wrapper
+      knowledge_generator.py      — Generates knowledge docs from CSV data
+      ingestion.py                — One-time Pinecone upsert script
+      rag_service.py              — Query: embed → retrieve → generate
+    schemas/
+      agent_query.py              — AgentQueryRequest, AgentQueryResponse
+    services/
+      recommendation_service.py   — Route search (no balances)
+      multi_card_optimizer_service.py — Core optimizer
+      explanation_service.py      — Template-based NLG
+    db/
+      thinkmiles.db               — SQLite database file
+
+frontend/src/
+  app/
+    page.tsx                      — Chatbot (state machine, all UI logic)
+    home/page.tsx                 — Landing page
+    login/page.tsx                — Auth page
+    layout.tsx                    — Root layout
+  lib/
+    api.ts                        — All API call functions
+    thinkmiles.ts                 — All TypeScript types and constants
+  middleware.ts                   — JWT cookie route protection
+
+
+================================================================================
+5. MULTI-CARD OPTIMIZER — DETAILED ALGORITHM
+================================================================================
+
+File: backend/app/services/multi_card_optimizer_service.py
+
+FUNCTION: optimize_multi_card(session, origin, destination, cabin_class,
+                               balances, limit)
+
+STEP 1: Input Normalization
+  origin       = origin.strip().upper()
+  destination  = destination.strip().upper()
+  cabin_class  = cabin_class.strip().lower().replace(" ", "_")
+  Return [] if any of origin/destination/cabin_class is empty
+  Return [] if balances is empty dict
+
+STEP 2: Load Transfer Partner Map
+  Query: SELECT LOWER(card_program), LOWER(canonical_partner_name),
+                transfer_ratio
+         FROM transfer_partners
+         WHERE partner_type = 'airline'
+         AND canonical_partner_name IS NOT NULL
+         DISTINCT
+
+  Build: card_to_airlines = {
+    card_lower: {airline_lower: transfer_ratio_str, ...},
+    ...
+  }
+
+STEP 3: Load Award Price Rows
+  Query: SELECT * FROM simulated_award_prices
+         WHERE origin = :origin
+           AND destination = :destination
+           AND cabin_class = :cabin_class
+
+STEP 4: Compute Results (nested loop)
+  FOR each award_row in award_rows:
+    airline_prog_lower = award_row.airline_program.lower()
+    points_required    = award_row.simulated_points_required
+    estimated_cash     = award_row.estimated_cash_price_usd
+    seats_available    = award_row.seats_available or 0
+
+    FOR each (card_lower, airline_to_ratio) in card_to_airlines:
+      SKIP if card_lower not in user's balances (case-insensitive)
+      SKIP if airline_prog_lower not in airline_to_ratio
+
+      ratio_str = airline_to_ratio[airline_prog_lower]
+      multiplier = parse_transfer_ratio(ratio_str)
+        -- regex: ^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$
+        -- result: source_side / airline_side
+        -- default 1.0 if null/blank/unparseable
+
+      required_source_points = max(0, ceil(points_required × multiplier))
+      available_points = balances[card_key]
+      affordable = (required_source_points <= available_points)
+
+      cents_per_point = (estimated_cash / required_source_points)
+                        IF required_source_points > 0 AND cash is not None
+                        ELSE 0.0
+        NOTE: variable is labeled "cents" but stored as dollars/point
+              Display: multiply by 100 to show as ¢/pt
+
+      rank_score = _compute_rank_score(affordable, required_source_points,
+                                       cents_per_point, seats_available)
+
+      APPEND result dict to results list
+
+STEP 5: Deduplicate by (airline_program, card_program)
+  seen = {}
+  FOR each result:
+    key = (result.airline_program, result.card_program)
+    IF key not in seen OR result.rank_score > seen[key].rank_score:
+      seen[key] = result
+  results = list(seen.values())
+
+STEP 6: Sort
+  results.sort(key=(affordable DESC, rank_score DESC))
+
+STEP 7: Apply Limit
+  return results[:limit or 1000]
+
+RANK SCORE FORMULA:
+  affordable_bonus   = 100.0 if affordable else 0.0
+  points_efficiency  = 25.0 / (1.0 + required_source_points / 50000)
+    [Range: 0 to 25. At 50k pts → score ~12.5, at 0 pts → 25.0]
+  value_score        = 25.0 × min(cents_per_point / 2.5, 1.0)
+    [Range: 0 to 25. Full score when cpp >= 2.5 dollars/point]
+  seats_bonus        = min(seats_available × 0.5, 5.0)
+    [Range: 0 to 5. 10 seats gives max 5.0]
+  raw = sum of above
+  result = min(raw, 150.0)
+
+
+================================================================================
+6. WHAT-IF AGENT — SCENARIO PARSER
+================================================================================
+
+File: backend/app/agents/what_if_agent.py
+
+PARSED SCENARIO FIELDS:
+  scenario_types : list[str]    — which types were detected
+  use_only_card  : str | None   — "Amex" | "Chase" | "Citi"
+  cabin_override : str | None   — "economy" | "premium_economy" |
+                                   "business" | "first"
+  objective      : str | None   — "lowest_points" | "best_value"
+  affordable_only: bool
+  compare_cards  : tuple[str,str] | None
+
+DETECTION RULES:
+
+use_only_card patterns (case-insensitive):
+  "use only {card}", "only {card}", "just {card}", "{card} only",
+  "using only {card}", "switch to {card}", "with only {card}",
+  "using {card}", "with {card}"
+  → canonical: "Amex" | "Chase" | "Citi"
+
+cabin_override patterns (regex):
+  r"\bpremium\s+economy\b" → "premium_economy"
+  r"\beconomy\b"           → "economy"
+  r"\bbusiness\b"          → "business"
+  r"\bfirst\b"             → "first"
+  First match wins — patterns checked in order above
+
+compare_cards patterns:
+  Pairs: (Amex,Chase), (Chase,Citi), (Amex,Citi)
+  Connectors: "vs", "versus", "and", "or", "against"
+  Pattern: "{card_a} {connector} {card_b}"
+  Returns (first, second) preserving user order
+
+objective patterns:
+  "lowest points" → "lowest_points"
+  "best value"    → "best_value"
+
+affordable_only:
+  "affordable only" in message → True
+
+EXECUTION FLOW (run_what_if):
+
+  1. Parse message → ParsedWhatIf
+  2. Determine effective_cabin = cabin_override or original cabin_class
+
+  IF compare_cards:
+    - Apply _apply_use_only_card() for each card separately
+    - Run optimize_multi_card() twice (once per card)
+    - Run generate_explanation() for each
+    - Return comparison dict: {card_a: results, card_b: results, comparison: top items}
+
+  ELSE:
+    - Apply _apply_use_only_card() if use_only_card set
+      (zeroes out balances for non-matching cards)
+    - Run optimize_multi_card() with effective_cabin + modified balances
+    - Apply _post_process_results():
+        IF affordable_only: filter to r.affordable == True
+        IF objective == "lowest_points": sort by required_source_points ASC
+        IF objective == "best_value": sort by cents_per_point DESC
+    - IF results empty (no balances): fallback to _recommendations_as_whatif()
+      which calls get_recommendations() and transforms to OptimizeResultItem format
+    - Run generate_explanation()
+    - Return results + explanation
+
+TOOL INPUT HANDLING (in multi_agent_orchestrator):
+  cabin_override provided → build clean message: "show me {cabin_display}"
+    (underscore replaced with space: "premium_economy" → "premium economy")
+  use_only_card provided  → build: "use only {card}"
+  affordable_only         → build: "affordable only"
+  raw message only if no structured params provided
+  This avoids false positives from verbose user messages containing
+  multiple cabin keywords (e.g., "instead of business, show first class")
+
+
+================================================================================
+7. MULTI-AGENT ORCHESTRATOR — TOOL DEFINITIONS AND LOOP
+================================================================================
+
+File: backend/app/agents/multi_agent_orchestrator.py
+
+MODEL       : claude-sonnet-4-6
+MAX_TOKENS  : 2048
+MAX_LOOPS   : 6 (safety cap on tool-call iterations)
+
+SYSTEM PROMPT (dynamic based on whether user has balances):
+  Core: ALWAYS call tools. Never fabricate data.
+  Tool selection rules (explicit):
+    - Cabin change → analyze_what_if with cabin_override
+    - Card restriction → analyze_what_if with use_only_card
+    - Card comparison → analyze_what_if
+    - Points gap / affordability → compute_points_gap
+    - Knowledge / strategy → query_knowledge
+    - Has balances → optimize_cards
+    - No balances → search_routes
+    - Multiple needs → call multiple tools
+
+TOOL 1: search_routes
+  Calls: get_recommendations(session, origin, destination, cabin_class,
+                             card_program?, limit)
+  Returns: results[0:10] transformed to OptimizeResultItem format
+           {total_found: int}
+
+TOOL 2: optimize_cards
+  Calls: optimize_multi_card(session, origin, dest, cabin, balances, limit)
+         generate_explanation(results, user_request, balances, mode="template")
+  Returns: {optimization_results: list[0:10],
+            explanation: dict,
+            total_found, affordable_count,
+            best_option_summary}
+
+TOOL 3: query_knowledge
+  Calls: query_rag(query, top_k)
+  Returns: {answer: str, sources_count: int}
+
+TOOL 4: analyze_what_if
+  Builds clean scenario message from structured parameters
+  Calls: run_what_if(session, message, balances, origin, dest, cabin, limit)
+  IF results empty → fallback to get_recommendations()
+  Returns (list case): {what_if_results[0:10], total_found, affordable_count,
+                        scenario, explanation_summary, explanation}
+  Returns (compare case): {comparison: dict, scenario, explanation}
+
+TOOL 5: compute_points_gap
+  Uses cached last_opt_results OR calls optimize_multi_card fresh
+  Returns (affordable): {already_affordable: True, affordable_count,
+                          cheapest_option, via_card,
+                          required_points, available_points}
+  Returns (not affordable): {already_affordable: False, closest_option,
+                              via_card, required_points, available_points,
+                              points_gap}
+
+AGENTIC LOOP:
+  WHILE iterations < MAX_LOOPS:
+    response = claude.messages.create(model, tools, messages)
+    IF stop_reason == "end_turn":
+      extract text blocks → final_answer
+      BREAK
+    IF stop_reason == "tool_use":
+      FOR each tool_use block in response.content:
+        execute tool → result
+        cache optimize_cards results (for compute_points_gap)
+        append tool_result to message list
+      append assistant response to messages
+      append tool results to messages
+      CONTINUE
+    ELSE: BREAK
+
+RESULT FLATTENING (4 priority passes):
+  Pass 1: query_knowledge  → flat["knowledge_answer"]
+           compute_points_gap → flat["points_gap"]
+  Pass 2: analyze_what_if  → flat["optimization_results"] (HIGHEST PRIORITY)
+                           → flat["explanation"]
+                           → flat["comparison"] (if compare case)
+  Pass 3: optimize_cards   → flat["optimization_results"] ONLY IF not set
+                           → flat["explanation"] ONLY IF not set
+                           → flat["affordable_count"]
+  Pass 4: search_routes    → flat["search_results"]
+                           → flat["optimization_results"] ONLY IF not set
+
+
+================================================================================
+8. RAG PIPELINE — STEP-BY-STEP
+================================================================================
+
+File: backend/app/rag/rag_service.py
+
+FUNCTION: query_rag(query: str, top_k: int = 5)
+
+STEP 1: Embed Query
+  client = OpenAI(api_key=OPENAI_API_KEY)
+  response = client.embeddings.create(
+    model="text-embedding-3-small",
+    input=[query]
+  )
+  query_vector = response.data[0].embedding  -- list[float], length 1536
+
+STEP 2: Query Pinecone — Knowledge Namespace
+  index = Pinecone(api_key).Index("thinkmiles")
+  result = index.query(
+    vector=query_vector,
+    top_k=top_k,
+    namespace="knowledge",
+    include_metadata=True
+  )
+  knowledge_hits = [{score, text, metadata}] for each match
+
+STEP 3: Query Pinecone — Routes Namespace
+  result = index.query(
+    vector=query_vector,
+    top_k=top_k,
+    namespace="routes",
+    include_metadata=True
+  )
+  route_hits = [{score, text, metadata}]
+
+STEP 4: Merge and Rank
+  all_hits = knowledge_hits + route_hits
+  all_hits.sort(key=score DESC)
+  all_hits = all_hits[:top_k]
+
+STEP 5: Build Context String
+  context = "[Source 1] {hit1.text}\n\n[Source 2] {hit2.text}\n\n..."
+
+STEP 6: Generate Answer
+  client.chat.completions.create(
+    model="gpt-4o-mini",
+    temperature=0.3,
+    max_tokens=600,
+    messages=[
+      {"role": "system", "content":
+        "You are ThinkMiles, an expert in airline award travel...
+         Answer using ONLY the provided context. Be specific and concise.
+         If context lacks info, say so honestly."},
+      {"role": "user", "content":
+        "Context:\n{context}\n\nQuestion: {query}\n\nAnswer:"}
+    ]
+  )
+  answer = response.choices[0].message.content
+
+STEP 7: Return
+  return {
+    "answer": answer.strip(),
+    "sources": all_hits  -- list of {score, text, metadata}
+  }
+
+EMBEDDING FUNCTION (embedder.py):
+  embed_texts(texts: list[str]) → list[list[float]]
+    Calls: client.embeddings.create(model="text-embedding-3-small", input=texts)
+    Returns: [item.embedding for item in response.data]
+
+  embed_text(text: str) → list[float]
+    Wrapper: embed_texts([text])[0]
+
+
+================================================================================
+9. RULE-BASED ORCHESTRATOR — INTENT ROUTING
+================================================================================
+
+File: backend/app/agents/orchestrator_agent.py
+
+INTENT DETECTION (keyword-based, evaluated in order):
+
+  1. Transfer partner request:
+     Keywords: "transfer partner", "transfer partners", "transfer to",
+               "which programs can i transfer"
+     → Plan: get_transfer_partners
+     → Tool: query TransferPartner table, return all airline partners
+
+  2. Rules/policy request:
+     Keywords: "rule", "rules", "policy", "policies", "cancellation",
+               "change fee", "award chart"
+     → Plan: lookup_program_rules (placeholder — returns "not_implemented")
+
+  3. Points gap request (evaluated before optimize):
+     Keywords: "more points", "points needed", "points short", "need more",
+               "how many points", "enough points", "points do i",
+               "points away", "points gap", "how much more", "afford this",
+               "can i afford", "have enough", "points to book"
+     Requires: balances provided + route inputs present
+     → Plan: points_gap_analysis
+     → Tool: optimize_multi_card → compute gap → custom final_answer
+
+  4. Optimize request (with balances):
+     Keywords: "best", "optimize", "use my points", "use points",
+               "available card points", "my balances", "points balance",
+               "maximize"
+     Requires: balances provided
+     → Plan: optimize_multi_card_then_explain
+     → Tools: optimize_multi_card, explain_optimization
+
+  5. Recommend (no balances, route present):
+     Requires: route inputs present, no balances
+     → Plan: recommend_awards
+     → Tool: recommend_awards
+
+  6. Explain request (with balances + route):
+     Keywords: "why", "explain", "compare", "break down", "reason"
+     → Plan: optimize_multi_card_then_explain
+     → Tools: optimize_multi_card, explain_optimization
+
+  7. Unknown (fallback):
+     → Plan: unknown
+     → Returns: helpful error message asking for more info
+
+POINTS GAP FINAL ANSWER (custom):
+  IF affordable options exist:
+    "Good news — you already have enough points for N option(s)!
+     Cheapest: {airline} via {card}: {required:,} pts required,
+     you have {available:,} pts. ✓"
+  ELSE:
+    "Closest option is {airline} via {card}:
+     you need {gap:,} more points
+     ({required:,} required, {available:,} available)."
+
+
+================================================================================
+10. EXPLANATION SERVICE — TEMPLATE ENGINE
+================================================================================
+
+File: backend/app/services/explanation_service.py
+
+INPUT:
+  results:      list[dict]  — optimizer output
+  user_request: str
+  balances:     dict
+  mode:         "template" | "llm"
+
+OUTPUT (ExplainOptimizationResponse):
+  best_option_summary:   str
+  why_it_was_chosen:     str
+  backup_option:         str
+  tradeoffs:             str
+  transfer_path_summary: str
+
+TEMPLATE LOGIC:
+
+  1. Select top option:
+     Prefer affordable items first.
+     Among affordable: pick highest rank_score.
+     If none affordable: pick item with highest rank_score overall.
+
+  2. best_option_summary:
+     IF affordable:
+       "The top-ranked option is {card} → {airline}: {origin}–{dest} in
+        {cabin}, requiring {required:,} pts (you have {available:,}).
+        Estimated cash value: ${cash:,.0f}."
+     ELSE:
+       "The top-ranked option is {card} → {airline}: {origin}–{dest} in
+        {cabin}, but your current balance ({available:,}) is below the
+        {required:,} pts needed."
+
+  3. why_it_was_chosen:
+     Reasons checked in priority:
+       - affordable=True AND highest rank_score → "most affordable + efficient"
+       - highest cents_per_point → "highest value per point"
+       - lowest required_source_points → "fewest points needed"
+       - most seats → "best seat availability"
+
+  4. backup_option:
+     Select second item (different from top option).
+     Format: "{card} → {airline}: {required:,} pts at {cpp*100:.2f}¢/pt."
+     "None." if only one result.
+
+  5. tradeoffs:
+     Compare top vs backup: points difference, cpp difference.
+     E.g., "The runner-up ({airline2}) costs {diff:,} more points but
+            offers {cpp_diff:.2f}¢/pt more value."
+
+  6. transfer_path_summary:
+     "{card} → {airline} at {ratio} ratio.
+      {required:,} {card} points needed for {airline_pts:,} airline miles."
+
+  cents_per_point display:
+     The stored value is dollars/point. Multiply by 100 for display as ¢/pt.
+     cpp_display = round(cents_per_point × 100, 2)
+
+
+================================================================================
+11. FRONTEND STATE MACHINE (CHATBOT)
+================================================================================
+
+File: frontend/src/app/page.tsx
+
+STATE: ConvStep (15 values)
+
+TRANSITIONS:
+
+  greeting
+    ├─ route detected (origin + dest + cabin) + cards known → searching
+    ├─ route detected (origin + dest + cabin) → collect_depart_date
+    ├─ route detected (origin + dest) → collect_cabin
+    ├─ origin only detected → collect_destination
+    ├─ dest only detected → collect_origin
+    └─ nothing detected → collect_route
+
+  collect_route
+    ├─ both airports parsed → collect_depart_date (or retry_cabin if cards known)
+    ├─ origin only → collect_destination
+    ├─ dest only → collect_origin
+    └─ neither → stay on collect_route (re-prompt)
+
+  collect_origin → (resolved) → collect_destination
+  collect_destination → (resolved) → collect_depart_date (or retry_cabin)
+
+  collect_depart_date → (calendar or text) → collect_return_date
+  collect_return_date → (round trip or one way) → collect_cabin
+
+  collect_cabin → (cabin selected via buttons) → collect_cards
+  collect_cards → (confirmed) → collect_miles_{first_card}
+
+  collect_miles_amex/chase/citi:
+    ├─ more cards remain → collect_miles_{next_card}
+    └─ all cards done → searching
+
+  searching
+    ├─ results found → results
+    └─ no results → collect_origin (re-search with existing card data)
+
+  results → (auto-transition after 600ms) → follow_up
+
+  follow_up
+    ├─ wantsNewSearch() → collect_origin (keep card data)
+    ├─ wantsMoreResults() → follow_up (paginate from allResultsRef)
+    ├─ isPointsGapQuery() → follow_up (client-side computation)
+    └─ all other messages → POST /agent/orchestrate → follow_up
+
+  retry_cabin
+    ├─ cabin selected → searching (skip card/miles collection)
+    └─ (shown after "new search" when cards already known)
+
+ONE-WAY DETECTION (text input for return date):
+  looksLikeADate(text): Returns True if text contains:
+    - Month name (jan, feb, mar ... dec)
+    - Date pattern: \d{1,2}[/-.]\d{1,2}[/-.]\d{2,4}
+    - ISO date: \d{4}[/-]\d{1,2}[/-]\d{1,2}
+  If text does NOT look like a date → treated as "one way"
+
+AIRPORT RESOLUTION:
+  resolveAirport(input: str) → {code: str, label: str} | null
+    1. If 2-4 uppercase letters → treat as direct IATA code
+    2. Lookup in AIRPORT_NAME_MAP (260+ entries)
+       Map: city/airport name (lowercase) → IATA code
+    3. Returns null if not found
+
+RESULT DISPLAY LOGIC:
+  messages array stores all ChatMsg items.
+  BotBubble renders based on msg.kind:
+    "text"        → plain text bubble
+    "results"     → ResultsContent (flight cards grid)
+    "rag"         → RagContent (answer + sources accordion)
+    "agent-trace" → Chip showing "⚡ Agents used: X · Y"
+    "cabin-select"→ triggers CabinButtons render below last bot message
+    "card-select" → triggers CardSelector render below last bot message
+
+PAGINATION:
+  allResultsRef: React.MutableRefObject<OptimizeResultItem[]>
+    Stores ALL results from current search
+  shownCountRef: React.MutableRefObject<number>
+    Tracks how many have been displayed
+  "Show more" → slice allResultsRef[shownCount : shownCount+10]
+               → addBot("results" kind, { items: batch, rankOffset })
+
+
+================================================================================
+12. FRONTEND COMPONENT TREE
+================================================================================
+
+ChatPage (page.tsx) — root component
+  ├── <header>
+  │     ├── Logo + brand name
+  │     ├── Username display
+  │     ├── Home button (→ /home)
+  │     ├── Clear chat button
+  │     └── Sign out button
+  │
+  ├── <div ref=listRef> — scrollable chat area
+  │     ├── messages.map()
+  │     │     ├── BotBubble
+  │     │     │     ├── RagContent (for "rag" kind)
+  │     │     │     │     ├── Knowledge badge
+  │     │     │     │     ├── Answer text
+  │     │     │     │     └── Sources accordion
+  │     │     │     ├── ResultsContent (for "results" kind)
+  │     │     │     │     ├── ExplainOptimization summary
+  │     │     │     │     ├── Results header (count, affordable count)
+  │     │     │     │     ├── ResultCard × N
+  │     │     │     │     │     ├── Rank badge + airline name
+  │     │     │     │     │     ├── Card program + transfer ratio
+  │     │     │     │     │     ├── Affordable/Need more badge
+  │     │     │     │     │     ├── Stat grid: Required / You have /
+  │     │     │     │     │     │              Cash val / ¢ per pt
+  │     │     │     │     │     └── Low seats warning (if ≤ 3)
+  │     │     │     │     └── "Why this?" accordion
+  │     │     │     └── Text bubble (for "text", "error" kinds)
+  │     │     └── UserBubble (plain text)
+  │     │
+  │     ├── CabinButtons (shown when step === "collect_cabin" | "retry_cabin")
+  │     ├── DatePicker (shown when step === "collect_depart_date")
+  │     ├── ReturnDatePicker (shown when step === "collect_return_date")
+  │     ├── CardSelector (shown when step === "collect_cards")
+  │     └── Typing indicator (shown when busy === true)
+  │
+  └── <footer> — input bar
+        ├── <textarea> — message input
+        └── Send button
+
+HomePage (home/page.tsx)
+  ├── <nav> — logo + username + sign out
+  ├── <hero> — greeting + tagline + CTA button
+  ├── STATS grid (4 cards: 22 Airlines, 45K+ Routes, 3 Cards, 4 Cabins)
+  ├── FEATURES grid (4 cards: Multi-Card, AI Knowledge, Route Coverage, Speed)
+  ├── CTA banner — secondary call to action
+  └── <footer>
+
+LoginPage (login/page.tsx)
+  ├── Logo
+  ├── Tab switcher (Sign In | Create Account)
+  ├── Form fields (username, password, email for register)
+  ├── Error display
+  ├── Submit button
+  └── Demo account link
+
+
+================================================================================
+13. AUTHENTICATION — JWT IMPLEMENTATION
+================================================================================
+
+File: backend/app/auth.py
+
+JWT CONFIGURATION:
+  Algorithm     : HS256 (HMAC SHA-256)
+  Secret Key    : os.environ.get("JWT_SECRET_KEY",
+                   "thinkmiles-change-this-secret-in-production-2026")
+  Expiry        : 60 × 24 = 1440 minutes (24 hours)
+  Token type    : bearer
+
+TOKEN CREATION:
+  create_access_token(data: dict, expires_delta?: timedelta) → str
+    payload = copy(data)
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=1440))
+    payload["exp"] = expire
+    return jwt.encode(payload, SECRET_KEY, algorithm="HS256")
+
+  Payload structure: {"sub": username, "exp": datetime}
+
+TOKEN VERIFICATION:
+  decode_token(token: str) → dict
+    return jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
+    Raises JWTError on: expired / invalid signature / algorithm mismatch
+
+PASSWORD HASHING:
+  hash_password(password: str) → str
+    encoded = password.encode("utf-8")
+    salt = bcrypt.gensalt()
+    hashed = bcrypt.hashpw(encoded, salt)
+    return hashed.decode("utf-8")
+
+  verify_password(plain: str, hashed: str) → bool
+    encoded_plain = plain.encode("utf-8")
+    encoded_hashed = hashed.encode("utf-8")
+    return bcrypt.checkpw(encoded_plain, encoded_hashed)
+    Returns False on any exception
+
+LOGIN FLOW:
+  1. Client sends {username, password} to POST /auth/login
+  2. Server queries users table for username (case-insensitive)
+  3. verify_password(plain, stored_hash) → bool
+  4. If True: create_access_token({"sub": username}) → JWT string
+  5. Return {access_token, token_type: "bearer", username}
+  6. Client stores JWT in cookie:
+     document.cookie = "thinkmiles_token={token}; path=/;
+                        max-age=86400; SameSite=Lax"
+     Also stores username in localStorage["thinkmiles_user"]
+
+MIDDLEWARE AUTH CHECK (Next.js):
+  File: frontend/src/middleware.ts
+  Matcher: all routes EXCEPT _next/static, _next/image, favicon.ico, *.png, *.svg
+  Logic:
+    IF pathname starts with "/login" → allow
+    ELSE IF cookie "thinkmiles_token" missing → redirect to /login
+    ELSE → allow
+
+
+================================================================================
+14. SEQUENCE DIAGRAMS (TEXT-BASED)
+================================================================================
+
+DIAGRAM 1: User Login
+─────────────────────
+  Browser          Next.js          FastAPI          SQLite
+     │                │                │                │
+     │─ POST /login ─>│                │                │
+     │                │─ POST /auth/login ─────────────>│
+     │                │                │<─ user row ─────│
+     │                │                │ verify_password()
+     │                │                │ create_access_token()
+     │                │<── {token} ────│                │
+     │<─ Set cookie ──│                │                │
+     │ redirect /home │                │                │
+
+DIAGRAM 2: Initial Flight Search
+──────────────────────────────────
+  Chatbot          FastAPI          Optimizer         SQLite
+     │                │                │                │
+     │─ POST /optimize-multi-card ────>│                │
+     │                │─ get_card_to_airline_partners ─>│
+     │                │<─ partner map ──────────────────│
+     │                │─ query award prices ───────────>│
+     │                │<─ rows ─────────────────────────│
+     │                │ compute ratios + rank scores     │
+     │                │ deduplicate by (airline, card)   │
+     │                │ sort + limit                     │
+     │<─ results ─────│                │                │
+     │─ POST /explain-optimization ───>│                │
+     │<─ explanation ─│                │                │
+     │ render cards   │                │                │
+
+DIAGRAM 3: Follow-Up — Multi-Agent Orchestrator
+─────────────────────────────────────────────────
+  Chatbot    FastAPI    Orchestrator    Claude API    Tools      Results
+     │           │            │              │           │           │
+     │─ POST /agent/orchestrate ──────────> │           │           │
+     │           │─ build context ─────────>│           │           │
+     │           │            │─ messages.create() ───> │           │
+     │           │            │<─ {tool_use: optimize} ─│           │
+     │           │            │─ execute optimize_cards ────────────>│
+     │           │            │<─ results ───────────────────────────│
+     │           │            │─ messages.create() ───> │           │
+     │           │            │<─ {tool_use: knowledge}─│           │
+     │           │            │─ execute query_rag ─────────────────>│
+     │           │            │<─ RAG answer ────────────────────────│
+     │           │            │─ messages.create() ───> │           │
+     │           │            │<─ {end_turn: "answer"} ─│           │
+     │           │ flatten intermediate_results          │           │
+     │<─ {final_answer, optimization_results, tools_used} ──────────│
+     │ render text + flight cards                        │           │
+
+DIAGRAM 4: RAG Query Pipeline
+──────────────────────────────
+  RAGService     OpenAI           Pinecone
+      │              │                │
+      │─ embed(query)────────────────>│
+      │<─ vector (1536-dim) ──────────│
+      │─ query(vector, ns="knowledge")────────────────────>│
+      │<─ top-k hits ───────────────────────────────────────│
+      │─ query(vector, ns="routes") ───────────────────────>│
+      │<─ top-k hits ───────────────────────────────────────│
+      │ merge + rank by score                               │
+      │ build context blocks                                │
+      │─ chat.completions.create(gpt-4o-mini, context) ────>│
+      │<─ generated answer ─────────────────────────────────│
+      │ return {answer, sources}                            │
+
+
+================================================================================
+15. ERROR HANDLING STRATEGY
+================================================================================
+
+BACKEND
+
+  FastAPI Global Handler:
+    @app.exception_handler(Exception)
+    Returns: {"detail": "An unexpected error occurred.", "error": str(exc)}
+    Status: 500
+
+  Validation Errors (Pydantic):
+    FastAPI auto-returns 422 Unprocessable Entity with field-level detail
+
+  Auth Errors:
+    401 — Invalid credentials
+    409 — Duplicate username
+
+  Service-Level:
+    Empty inputs → return [] (not error)
+    No transfer partners for card → return [] silently
+    Invalid airport codes → empty results (SQL WHERE filters to empty)
+
+  Agent-Level:
+    Tool execution exceptions → {error: str(exc)} returned to Claude
+    Claude continues and generates best answer with partial data
+
+  RAG-Level:
+    Empty results from Pinecone → GPT-4o-mini answers "context insufficient"
+    OpenAI timeout → exception propagates to 500 handler
+
+FRONTEND
+
+  API call failures → try/catch in each handler:
+    addBot("Sorry, I ran into an issue. Please try again.", "error")
+
+  Chat state recovery:
+    localStorage used to persist state
+    On corrupted state load → fallback to fresh greeting
+
+  Empty results:
+    Optimizer returns [] → prompt user to try different route/hubs
+    Show suggested airports: JFK, LAX, LHR, DXB, SIN, NRT, CDG, ORD
+
+  Airport not recognized:
+    resolveAirport() returns null → "I didn't recognize {text}..."
+    User re-prompted with examples
+
+
+================================================================================
+16. CONFIGURATION AND ENVIRONMENT VARIABLES
+================================================================================
+
+File: .env (project root — ThinkMiles1/.env)
+Loaded by: python-dotenv at FastAPI startup (main.py top-level)
+
+Variable              Required   Default                        Description
+--------------------  --------   ----------------------------   ---------------------
+ANTHROPIC_API_KEY     YES        None                           Claude API key
+OPENAI_API_KEY        YES        None                           OpenAI API key
+PINECONE_API_KEY      YES        None                           Pinecone API key
+PINECONE_INDEX_NAME   NO         "thinkmiles"                   Pinecone index name
+JWT_SECRET_KEY        NO         "thinkmiles-change-this-..."   JWT signing secret
+AVIATIONSTACK_API_KEY NO         None                           Unused in current flow
+
+Frontend (.env.local or next.config):
+Variable                    Default                    Description
+------------------------    -------------------------  ----------------------
+NEXT_PUBLIC_API_BASE_URL    "http://localhost:8000"    Backend base URL
+
+DOTENV LOADING ORDER (main.py):
+  1. ThinkMiles1/.env (parents[2] from main.py)
+  2. ThinkMiles1/backend/.env (parents[1])
+  3. ./env (CWD)
+  First file found wins; override=False (existing env vars take precedence)
+
+PINECONE INITIALIZATION:
+  Region  : us-east-1 (AWS)
+  Cloud   : aws
+  Dimension: 1536
+  Metric  : cosine
+  Index auto-created if it doesn't exist (pinecone_client.py)
+
+
+================================================================================
+END OF LOW LEVEL DESIGN DOCUMENT
+================================================================================

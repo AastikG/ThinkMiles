@@ -1,0 +1,541 @@
+================================================================================
+         THINKMILES — HIGH LEVEL DESIGN (HLD)
+         Award Travel Optimization Platform
+         Version 1.0 | Sem 4 Project
+================================================================================
+
+
+TABLE OF CONTENTS
+-----------------
+1.  System Overview
+2.  Goals and Objectives
+3.  High-Level Architecture
+4.  Layer Descriptions
+5.  Technology Stack
+6.  Data Flow — Primary User Journey
+7.  Data Flow — Follow-Up / AI Agent Journey
+8.  System Integration Points
+9.  Non-Functional Requirements
+10. Security Design
+11. Deployment Architecture
+12. Scalability Considerations
+13. Assumptions and Constraints
+
+
+================================================================================
+1. SYSTEM OVERVIEW
+================================================================================
+
+ThinkMiles is an AI-powered award travel optimization platform that helps
+users maximize the value of their credit card reward points when booking
+flights. The system accepts user point balances across multiple credit card
+programs (American Express, Chase, Citi), searches across 22 airline
+transfer partners, and recommends the best award flights by computing
+transfer paths, affordability, and cents-per-point value.
+
+The platform uses a multi-layer AI pipeline:
+  - A structured data optimizer backed by a SQLite database (62,776 rows)
+  - A Retrieval-Augmented Generation (RAG) pipeline backed by Pinecone
+    vector database (45,321 vectors)
+  - A multi-agent orchestrator powered by Claude (claude-sonnet-4-6) with
+    5 specialist tools that plan, execute, and synthesize responses
+
+Users interact via a conversational chatbot interface with a guided
+state-machine flow for flight searches and free-form follow-up questions.
+
+
+================================================================================
+2. GOALS AND OBJECTIVES
+================================================================================
+
+Primary Goals:
+  G1. Allow users to find best-value award flights across multiple card programs
+  G2. Compute exact points requirements accounting for transfer ratios
+  G3. Provide AI-generated explanations and strategy advice
+  G4. Support what-if scenario analysis (cabin changes, card restrictions)
+  G5. Deliver a natural-language conversational interface
+
+Secondary Goals:
+  G6. Secure user accounts with JWT-based authentication
+  G7. Persistent chat history across sessions
+  G8. Responsive UI usable on desktop and mobile
+
+Out of Scope:
+  - Real-time flight availability from airline systems
+  - Actual booking or payment processing
+  - Loyalty account integration
+  - Push notifications
+
+
+================================================================================
+3. HIGH-LEVEL ARCHITECTURE
+================================================================================
+
+The system follows a 6-layer architecture:
+
+  +------------------------------------------------------------------+
+  |  LAYER 1 — PRESENTATION (Browser / Client)                       |
+  |  Next.js 16 + React 19 + Tailwind CSS v4                         |
+  |  Pages: /login  /home  / (chatbot)                               |
+  +------------------------------------------------------------------+
+                              |  HTTP/REST (JSON)
+                              v
+  +------------------------------------------------------------------+
+  |  LAYER 2 — API GATEWAY (Backend Server)                          |
+  |  FastAPI (Python) — Port 8000                                     |
+  |  JWT Auth Middleware | CORS | Error Handling | Pydantic Schemas   |
+  |  14 REST Endpoints                                                |
+  +------------------------------------------------------------------+
+                              |  Python function calls
+                              v
+  +------------------------------------------------------------------+
+  |  LAYER 3 — AGENT ORCHESTRATION                                   |
+  |  +-----------------------+  +------------------+                 |
+  |  | Multi-Agent           |  | Rule-Based        |                 |
+  |  | Orchestrator          |  | Orchestrator       |                |
+  |  | (Claude claude-sonnet-4-6)|  | (keyword routing) |               |
+  |  | 5 specialist tools    |  | 6 intent handlers |                 |
+  |  +-----------------------+  +------------------+                 |
+  |                             +------------------+                 |
+  |                             | What-If Agent    |                 |
+  |                             | (scenario engine)|                 |
+  |                             +------------------+                 |
+  +------------------------------------------------------------------+
+                              |  Service calls
+                              v
+  +------------------------------------------------------------------+
+  |  LAYER 4 — BUSINESS LOGIC (Services)                            |
+  |  +--------------------+  +---------------+  +-----------------+ |
+  |  | Recommendation     |  | Multi-Card    |  | Explanation     | |
+  |  | Service            |  | Optimizer     |  | Service         | |
+  |  | (route search)     |  | (ranking +    |  | (template NLG)  | |
+  |  |                    |  |  affordability)|  |                 | |
+  |  +--------------------+  +---------------+  +-----------------+ |
+  |  +--------------------+                                         |
+  |  | RAG Service        |                                         |
+  |  | (Pinecone search + |                                         |
+  |  |  GPT-4o-mini gen)  |                                         |
+  |  +--------------------+                                         |
+  +------------------------------------------------------------------+
+                              |  Read/Write
+                              v
+  +------------------------------------------------------------------+
+  |  LAYER 5 — DATA STORES                                           |
+  |  +---------------------------+  +-----------------------------+  |
+  |  | SQLite Database           |  | Pinecone Vector DB          |  |
+  |  | thinkmiles.db             |  | Index: "thinkmiles"         |  |
+  |  | 6 tables, ~62K award rows |  | 45,321 vectors (1536-dim)  |  |
+  |  | + transfer partners       |  | 2 namespaces: knowledge     |  |
+  |  | + user accounts           |  |               routes        |  |
+  |  +---------------------------+  +-----------------------------+  |
+  +------------------------------------------------------------------+
+                              |  API calls
+                              v
+  +------------------------------------------------------------------+
+  |  LAYER 6 — EXTERNAL AI APIS                                      |
+  |  +-----------------------------+  +---------------------------+  |
+  |  | Anthropic Claude API        |  | OpenAI API                |  |
+  |  | Model: claude-sonnet-4-6    |  | Embeddings: text-embed-   |  |
+  |  | Usage: Multi-agent brain    |  |   3-small (1536-dim)      |  |
+  |  |        Tool use planning    |  | Generation: gpt-4o-mini   |  |
+  |  +-----------------------------+  +---------------------------+  |
+  +------------------------------------------------------------------+
+
+
+================================================================================
+4. LAYER DESCRIPTIONS
+================================================================================
+
+LAYER 1 — PRESENTATION
+  The frontend is built with Next.js 16 (App Router) and React 19. Three
+  main pages exist:
+    /login  — Authentication (login / register with JWT)
+    /home   — Landing page with brand info, stats, and CTA
+    /       — Conversational chatbot (the core UI)
+
+  The chatbot implements a state machine with 15 conversation steps,
+  handling both structured guided flows (collecting origin, destination,
+  dates, cards, balances) and free-form follow-up questions delegated to
+  the AI orchestration layer. Chat history is persisted in localStorage.
+
+LAYER 2 — API GATEWAY
+  FastAPI serves 14 REST endpoints. All POST requests use JSON bodies
+  validated by Pydantic models. The server loads environment variables
+  via python-dotenv at startup. CORS is configured to accept all origins
+  (to be locked down in production). Unhandled exceptions return 500 with
+  error detail.
+
+LAYER 3 — AGENT ORCHESTRATION
+  Three agents handle different query types:
+
+  Multi-Agent Orchestrator (PRIMARY follow-up handler):
+    Uses Claude claude-sonnet-4-6 with tool use. Claude reads the trip context
+    and user query, selects which specialist tools to invoke (can call
+    multiple), executes them, and synthesizes a coherent final answer.
+    Supports up to 6 tool-call loops per request.
+
+  Rule-Based Orchestrator (FALLBACK):
+    Keyword-based intent routing for deterministic scenarios. Handles:
+    optimize+explain, points gap, transfer partners, rules lookup.
+
+  What-If Agent:
+    Regex-based scenario parser for structured what-if analysis. Detects:
+    cabin overrides, card restrictions, card comparisons, objective switches,
+    affordable-only filters.
+
+LAYER 4 — BUSINESS LOGIC
+  Four services implement core domain logic:
+
+  Recommendation Service: Filters simulated_award_prices by route/cabin,
+    optionally filters by card program via transfer_partners join.
+
+  Multi-Card Optimizer: The core service. Joins awards with transfer
+    partners for each card in the user's balances, computes transfer
+    ratios, required source points, affordability, and a weighted rank
+    score. Deduplicates by (airline, card) pair.
+
+  Explanation Service: Template-based natural language generator producing
+    5-field structured explanations for optimizer results.
+
+  RAG Service: Embeds query with OpenAI, retrieves from two Pinecone
+    namespaces, merges by score, generates answer with GPT-4o-mini.
+
+LAYER 5 — DATA STORES
+  SQLite Database (thinkmiles.db):
+    Local file-based relational database with 6 tables. Pre-loaded at
+    project setup via seed_loader.py from CSV files.
+
+  Pinecone Vector Database:
+    Cloud-hosted serverless vector index. Populated once via ingestion.py.
+    Uses cosine similarity. Two namespaces partition knowledge docs from
+    route summaries.
+
+LAYER 6 — EXTERNAL AI APIS
+  Anthropic Claude API:
+    Used exclusively by the Multi-Agent Orchestrator. Called via the
+    official Python SDK (anthropic). Handles tool use protocol.
+
+  OpenAI API:
+    Used by the RAG pipeline for both embedding (text-embedding-3-small)
+    and answer generation (gpt-4o-mini).
+
+
+================================================================================
+5. TECHNOLOGY STACK
+================================================================================
+
+BACKEND
+  Language        : Python 3.11+
+  Framework       : FastAPI 0.136.0
+  ASGI Server     : Uvicorn 0.45.0
+  ORM             : SQLAlchemy 2.0.49
+  Database        : SQLite (via SQLAlchemy)
+  Validation      : Pydantic 2.13.3
+  Auth            : python-jose 3.5.0 (JWT HS256), bcrypt 5.0.0
+  AI SDK          : anthropic 0.97.0
+  OpenAI SDK      : openai 2.32.0
+  Vector DB SDK   : pinecone 8.1.2
+  Config          : python-dotenv 1.2.2
+  Data Processing : pandas 3.0.2
+
+FRONTEND
+  Language        : TypeScript 5.x
+  Framework       : Next.js 16.2.1 (App Router)
+  UI Library      : React 19.2.4
+  Styling         : Tailwind CSS 4.x
+  Build Tool      : Turbopack (Next.js default)
+  State           : React hooks + localStorage persistence
+
+DATA
+  Primary DB      : SQLite — thinkmiles.db
+  Vector DB       : Pinecone (serverless, AWS us-east-1)
+  Embedding Model : text-embedding-3-small (1536 dimensions)
+  Generation Model: gpt-4o-mini
+  Orchestration   : claude-sonnet-4-6
+
+
+================================================================================
+6. DATA FLOW — PRIMARY USER JOURNEY (Flight Search)
+================================================================================
+
+Step 1: User opens the app → middleware checks JWT cookie
+  If no token → redirect to /login
+  If token present → redirect to /home
+
+Step 2: User clicks "Start Planning" → navigates to / (chatbot)
+
+Step 3: Chatbot greets user, walks through guided collection:
+  [Chatbot] → Asks: "Where are you flying from and to?"
+  [User]    → Types: "New York to London"
+  [Frontend]→ parseGreetingIntent() extracts JFK and LHR
+  [Chatbot] → Asks for departure date (calendar picker shown)
+  [User]    → Selects or types date
+  [Chatbot] → Asks for return date or one-way
+  [Chatbot] → Shows cabin class buttons (Economy / Premium Economy /
+                Business / First Class)
+  [User]    → Clicks cabin
+  [Chatbot] → Shows card program selector (Amex / Chase / Citi)
+  [User]    → Selects cards and types point balances
+
+Step 4: Frontend calls POST /optimize-multi-card
+  Request: {origin, destination, cabin_class, balances, limit: 30}
+  Response: list[OptimizeMultiCardResultItem]
+
+Step 5: Frontend calls POST /explain-optimization
+  Request: {optimization_results, user_request, balances, mode: "template"}
+  Response: ExplainOptimizationResponse
+
+Step 6: Chatbot displays:
+  - AI-generated best option summary
+  - Top 10 result cards (sortable)
+  - Expandable "Why this recommendation?" section
+  - "Show more" option if > 10 results
+
+Step 7: User is now in "follow_up" state → free-form questions handled
+  by the multi-agent orchestrator (see Flow 7 below)
+
+
+================================================================================
+7. DATA FLOW — FOLLOW-UP / AI AGENT JOURNEY
+================================================================================
+
+User types any follow-up question after seeing results.
+
+Client-side instant responses (no API call):
+  "show more"    → Paginate cached allResultsRef array
+  "new search"   → Reset route, keep card data, restart flow
+  "points gap"   → Compute from cached results, display instantly
+
+All other questions → POST /agent/orchestrate:
+
+  Request: {message, origin, destination, cabin_class, balances, limit: 20}
+
+  Orchestrator Flow:
+    1. Build system prompt with explicit tool selection rules
+    2. Build context block from trip details (origin, dest, cabin, balances)
+    3. Send to Claude claude-sonnet-4-6 with 5 tool definitions
+    4. Claude selects tools to call (can call multiple in sequence)
+
+    Tool Execution Examples:
+      "Show economy instead"    → analyze_what_if(cabin_override="economy")
+                                   → optimize_multi_card with economy cabin
+                                   → generate_explanation
+      "Why was this best?"      → optimize_cards + query_knowledge
+      "Compare Amex vs Chase"   → analyze_what_if(compare_cards)
+      "How many more points?"   → compute_points_gap
+      "How do transfers work?"  → query_knowledge → Pinecone RAG
+
+    5. Tool results fed back to Claude
+    6. Claude generates final natural-language answer
+    7. Results flattened with priority:
+         analyze_what_if > optimize_cards > search_routes
+    8. Return AgentQueryResponse
+
+  Frontend Rendering:
+    If intermediate_results["optimization_results"] is non-empty array
+    → Render result cards + AI synthesis text
+    Else
+    → Render text answer only
+
+  Agent trace chip shown: "⚡ Agents used: X · Y"
+
+
+================================================================================
+8. SYSTEM INTEGRATION POINTS
+================================================================================
+
+Integration 1: Anthropic Claude API
+  Protocol : HTTPS REST
+  Auth     : API key (Bearer token in Authorization header)
+  SDK      : anthropic Python SDK
+  Usage    : Multi-agent orchestration, tool use protocol
+  Endpoint : api.anthropic.com/v1/messages
+
+Integration 2: OpenAI API
+  Protocol : HTTPS REST
+  Auth     : API key (Bearer token)
+  SDK      : openai Python SDK
+  Usage    : text-embedding-3-small (1536-dim vectors)
+             gpt-4o-mini (RAG answer generation)
+  Endpoint : api.openai.com/v1/
+
+Integration 3: Pinecone Vector Database
+  Protocol : HTTPS REST / gRPC
+  Auth     : API key
+  SDK      : pinecone Python SDK 8.1.2
+  Index    : "thinkmiles" (AWS us-east-1, serverless)
+  Metric   : cosine similarity
+  Dimension: 1536
+
+Integration 4: Frontend ↔ Backend
+  Protocol : HTTP/REST
+  Format   : JSON
+  Base URL : http://localhost:8000 (dev) / configurable via
+             NEXT_PUBLIC_API_BASE_URL env var
+  Auth     : JWT stored in cookie "thinkmiles_token"
+             Read by Next.js middleware for route protection
+
+
+================================================================================
+9. NON-FUNCTIONAL REQUIREMENTS
+================================================================================
+
+PERFORMANCE
+  NFR-P1  : Initial flight search (optimize + explain) < 3 seconds
+  NFR-P2  : RAG query response < 5 seconds
+  NFR-P3  : Multi-agent orchestration < 10 seconds (multiple tool calls)
+  NFR-P4  : Frontend initial load < 2 seconds (Next.js static optimization)
+  NFR-P5  : Client-side responses (show more, points gap) < 100ms
+
+RELIABILITY
+  NFR-R1  : Graceful degradation if Anthropic API unavailable
+             (rule-based orchestrator as fallback)
+  NFR-R2  : Empty result handling at every service level
+  NFR-R3  : JWT expiry handled gracefully (redirect to login)
+  NFR-R4  : Invalid airport codes return empty results (not errors)
+
+SCALABILITY (Future)
+  NFR-S1  : SQLite suitable for demo; PostgreSQL for production scale
+  NFR-S2  : Pinecone serverless auto-scales with query volume
+  NFR-S3  : FastAPI async endpoints for concurrent request handling
+  NFR-S4  : Next.js static pages cached at CDN edge
+
+USABILITY
+  NFR-U1  : Mobile-responsive UI (Tailwind CSS)
+  NFR-U2  : Chat history persists across browser sessions (localStorage)
+  NFR-U3  : 260+ airports supported by name or IATA code
+  NFR-U4  : Calendar date picker + manual text input options
+
+MAINTAINABILITY
+  NFR-M1  : All AI keys externalized in .env file
+  NFR-M2  : Re-ingestion script for Pinecone updates (ingestion.py)
+  NFR-M3  : Comprehensive test suite (58 tests, 6 categories)
+  NFR-M4  : Modular service layer (each service independently testable)
+
+
+================================================================================
+10. SECURITY DESIGN
+================================================================================
+
+AUTHENTICATION
+  - JWT tokens issued on login/register
+  - Algorithm: HS256 (HMAC-SHA256)
+  - Token lifetime: 24 hours
+  - Stored in HTTP cookie "thinkmiles_token" (path=/, SameSite=Lax)
+  - Secret key: JWT_SECRET_KEY environment variable
+  - Fallback secret: hardcoded (MUST be changed in production)
+
+ROUTE PROTECTION
+  - Next.js middleware intercepts all non-/login routes
+  - Checks for thinkmiles_token cookie
+  - Redirects to /login if missing or invalid
+  - Static assets excluded from middleware
+
+PASSWORD SECURITY
+  - bcrypt hashing with automatic salt generation
+  - Plain text passwords never stored or logged
+  - Verification via constant-time comparison (bcrypt.checkpw)
+
+API SECURITY (Current)
+  - No rate limiting (add in production)
+  - CORS allow_origins=["*"] (restrict to frontend domain in production)
+  - No API key required for backend endpoints (internal demo use)
+
+KNOWN SECURITY ITEMS FOR PRODUCTION
+  - Lock down CORS to specific frontend domain
+  - Add rate limiting (slowapi or similar)
+  - Use PostgreSQL with connection pooling
+  - Store JWT secret in secrets manager (AWS Secrets Manager, etc.)
+  - Enable HTTPS (TLS termination at load balancer)
+  - Add input sanitization for SQL injection prevention
+    (SQLAlchemy parameterized queries already handle this)
+
+
+================================================================================
+11. DEPLOYMENT ARCHITECTURE
+================================================================================
+
+CURRENT (Development)
+  +------------------+     +------------------+
+  | Frontend         |     | Backend          |
+  | Next.js dev      | --> | FastAPI + Uvicorn |
+  | localhost:3000   |     | localhost:8000   |
+  +------------------+     +------------------+
+         |                         |
+         |                 +-------+--------+
+         |                 | SQLite DB      |
+         |                 | thinkmiles.db  |
+         |                 +----------------+
+         |                         |
+         +----------+--------------+
+                    |
+          +---------+---------+
+          | External Services |
+          | Pinecone (cloud)  |
+          | Anthropic API     |
+          | OpenAI API        |
+          +-------------------+
+
+RECOMMENDED PRODUCTION
+  +-----------------+     +------------------+     +------------------+
+  | CDN / Edge      | --> | Load Balancer    | --> | FastAPI Instances |
+  | (Vercel/CF)     |     | (Nginx/AWS ALB)  |     | (2+ replicas)    |
+  | Next.js hosted  |     +------------------+     +------------------+
+  +-----------------+                                       |
+                                               +-----------+-----------+
+                                               |                       |
+                                      +--------+------+    +-----------+-----+
+                                      | PostgreSQL DB |    | Pinecone (cloud)|
+                                      | (AWS RDS /    |    | (existing index) |
+                                      |  Cloud SQL)   |    +------------------+
+                                      +---------------+
+
+
+================================================================================
+12. SCALABILITY CONSIDERATIONS
+================================================================================
+
+CURRENT BOTTLENECKS
+  1. SQLite — Single-writer limitation, not suitable for concurrent writes
+     Solution: Migrate to PostgreSQL with SQLAlchemy (minimal code change)
+
+  2. Synchronous FastAPI endpoints — Some services block on external API calls
+     Solution: Convert agent/RAG endpoints to async with asyncio
+
+  3. Single backend instance — No horizontal scaling
+     Solution: Deploy behind load balancer with stateless FastAPI instances
+
+  4. localStorage state — Per-device only
+     Solution: Add server-side session storage (Redis) for cross-device
+
+WHAT SCALES ALREADY
+  - Pinecone: Fully managed, auto-scales query throughput
+  - Anthropic/OpenAI APIs: Managed cloud APIs with rate limit tiers
+  - Next.js frontend: Static pages + ISR, CDN-cacheable
+  - Optimizer algorithm: O(routes × cards) — fast for demo scale
+
+
+================================================================================
+13. ASSUMPTIONS AND CONSTRAINTS
+================================================================================
+
+ASSUMPTIONS
+  A1. Award prices are simulated — not real-time from airline systems
+  A2. Transfer partners and ratios reflect publicly available data
+  A3. Users understand points/miles terminology
+  A4. Single-server deployment for demo/academic purposes
+  A5. All three card programs (Amex, Chase, Citi) available to users
+
+CONSTRAINTS
+  C1. SQLite limits concurrent write operations
+  C2. OpenAI and Anthropic API rate limits apply
+  C3. Pinecone free tier: 2GB storage, shared resources
+  C4. Python 3.11-3.12 required (bcrypt incompatible with 3.14)
+  C5. Award data is static — no real-time pricing or availability
+  C6. English language only (no i18n)
+  C7. No mobile app — web browser only
+
+
+================================================================================
+END OF HIGH LEVEL DESIGN DOCUMENT
+================================================================================

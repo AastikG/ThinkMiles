@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ThinkMiles — System Architecture</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    background: #0f172a;
+    color: #e2e8f0;
+    min-height: 100vh;
+    padding: 40px 24px;
+  }
+
+  /* ── Header ── */
+  .header {
+    text-align: center;
+    margin-bottom: 48px;
+  }
+  .header .logo {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    background: rgba(59,130,246,0.15);
+    border: 1px solid rgba(59,130,246,0.3);
+    border-radius: 16px;
+    padding: 12px 24px;
+    margin-bottom: 20px;
+  }
+  .header .logo .plane { font-size: 28px; }
+  .header .logo h1 { font-size: 26px; font-weight: 800; color: #fff; letter-spacing: -0.5px; }
+  .header .subtitle {
+    font-size: 14px;
+    color: #94a3b8;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .header .tagline {
+    margin-top: 8px;
+    font-size: 13px;
+    color: #64748b;
+  }
+
+  /* ── Diagram wrapper ── */
+  .diagram {
+    max-width: 1100px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+
+  /* ── Layer ── */
+  .layer {
+    border-radius: 16px;
+    border: 1.5px solid;
+    padding: 20px 24px;
+    position: relative;
+  }
+  .layer-label {
+    position: absolute;
+    top: -12px;
+    left: 20px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    padding: 2px 12px;
+    border-radius: 20px;
+    border: 1.5px solid;
+  }
+
+  /* Layer colours */
+  .layer-user    { background: rgba(139,92,246,0.08); border-color: rgba(139,92,246,0.35); }
+  .layer-user .layer-label { background: #1e1b4b; border-color: rgba(139,92,246,0.5); color: #a78bfa; }
+
+  .layer-api     { background: rgba(14,165,233,0.08); border-color: rgba(14,165,233,0.35); }
+  .layer-api .layer-label { background: #082f49; border-color: rgba(14,165,233,0.5); color: #38bdf8; }
+
+  .layer-agents  { background: rgba(245,158,11,0.08); border-color: rgba(245,158,11,0.35); }
+  .layer-agents .layer-label { background: #1c1200; border-color: rgba(245,158,11,0.5); color: #fbbf24; }
+
+  .layer-services{ background: rgba(16,185,129,0.08); border-color: rgba(16,185,129,0.35); }
+  .layer-services .layer-label { background: #022c22; border-color: rgba(16,185,129,0.5); color: #34d399; }
+
+  .layer-data    { background: rgba(239,68,68,0.08); border-color: rgba(239,68,68,0.35); }
+  .layer-data .layer-label { background: #1f0505; border-color: rgba(239,68,68,0.5); color: #f87171; }
+
+  .layer-ext     { background: rgba(100,116,139,0.08); border-color: rgba(100,116,139,0.35); }
+  .layer-ext .layer-label { background: #0f172a; border-color: rgba(100,116,139,0.5); color: #94a3b8; }
+
+  /* ── Arrow between layers ── */
+  .arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 6px 0;
+    font-size: 11px;
+    color: #475569;
+  }
+  .arrow .line {
+    flex: 1;
+    max-width: 120px;
+    height: 1px;
+    background: linear-gradient(to right, transparent, #334155, transparent);
+  }
+  .arrow .chevron { font-size: 18px; color: #334155; }
+  .arrow .label {
+    font-size: 10px;
+    color: #475569;
+    letter-spacing: 0.06em;
+    font-weight: 600;
+    text-transform: uppercase;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 2px 8px;
+  }
+
+  /* ── Cards grid ── */
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; }
+  .cards.center { justify-content: center; }
+
+  /* ── Card ── */
+  .card {
+    background: rgba(255,255,255,0.04);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px;
+    padding: 14px 16px;
+    flex: 1;
+    min-width: 160px;
+  }
+  .card.highlight {
+    border-color: rgba(245,158,11,0.4);
+    background: rgba(245,158,11,0.05);
+  }
+  .card .card-icon { font-size: 20px; margin-bottom: 6px; }
+  .card .card-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #f1f5f9;
+    margin-bottom: 4px;
+  }
+  .card .card-sub {
+    font-size: 11px;
+    color: #64748b;
+    line-height: 1.5;
+  }
+  .card .tag {
+    display: inline-block;
+    margin-top: 6px;
+    font-size: 10px;
+    padding: 2px 8px;
+    border-radius: 20px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+  .tag-purple { background: rgba(139,92,246,0.2); color: #a78bfa; }
+  .tag-blue   { background: rgba(14,165,233,0.2); color: #38bdf8; }
+  .tag-amber  { background: rgba(245,158,11,0.2); color: #fbbf24; }
+  .tag-green  { background: rgba(16,185,129,0.2); color: #34d399; }
+  .tag-red    { background: rgba(239,68,68,0.2);  color: #f87171; }
+  .tag-slate  { background: rgba(100,116,139,0.2); color: #94a3b8; }
+
+  /* ── Orchestrator box (special) ── */
+  .orchestrator-box {
+    background: linear-gradient(135deg, rgba(245,158,11,0.12), rgba(251,191,36,0.04));
+    border: 1.5px solid rgba(245,158,11,0.4);
+    border-radius: 14px;
+    padding: 16px 20px;
+    flex: 2;
+    min-width: 280px;
+  }
+  .orchestrator-box .title {
+    font-size: 13px;
+    font-weight: 800;
+    color: #fbbf24;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .orchestrator-box .model-tag {
+    font-size: 10px;
+    background: rgba(245,158,11,0.2);
+    color: #fcd34d;
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-weight: 600;
+  }
+  .tools-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .tool-chip {
+    background: rgba(245,158,11,0.1);
+    border: 1px solid rgba(245,158,11,0.25);
+    border-radius: 6px;
+    padding: 6px 4px;
+    text-align: center;
+    font-size: 10px;
+    color: #fbbf24;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+  .tool-chip .tool-icon { font-size: 14px; display: block; margin-bottom: 2px; }
+
+  /* ── Data stores ── */
+  .db-box {
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 10px;
+    padding: 12px 14px;
+    flex: 1;
+    min-width: 200px;
+  }
+  .db-box .db-title {
+    font-size: 12px;
+    font-weight: 700;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .db-box ul {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .db-box ul li {
+    font-size: 11px;
+    color: #64748b;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .db-box ul li::before { content: "›"; color: #334155; }
+
+  /* ── Flow summary ── */
+  .flow-box {
+    margin-top: 40px;
+    background: rgba(255,255,255,0.02);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 16px;
+    padding: 24px;
+    max-width: 1100px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+  .flow-box h3 {
+    font-size: 13px;
+    font-weight: 700;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    margin-bottom: 16px;
+  }
+  .flow-steps {
+    display: flex;
+    gap: 0;
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+  .flow-step {
+    flex: 1;
+    min-width: 140px;
+    text-align: center;
+    padding: 0 12px;
+    position: relative;
+  }
+  .flow-step:not(:last-child)::after {
+    content: "→";
+    position: absolute;
+    right: -8px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: #334155;
+    font-size: 18px;
+  }
+  .step-num {
+    width: 28px; height: 28px;
+    border-radius: 50%;
+    background: #1e293b;
+    border: 1.5px solid #334155;
+    color: #64748b;
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0 auto 8px;
+  }
+  .step-title { font-size: 12px; font-weight: 700; color: #e2e8f0; margin-bottom: 4px; }
+  .step-sub { font-size: 10px; color: #475569; line-height: 1.4; }
+
+  /* ── Stats bar ── */
+  .stats-bar {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 40px;
+    max-width: 1100px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+  .stat {
+    flex: 1;
+    min-width: 100px;
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 10px;
+    padding: 14px;
+    text-align: center;
+  }
+  .stat .val { font-size: 22px; font-weight: 800; color: #f1f5f9; }
+  .stat .lbl { font-size: 10px; color: #475569; margin-top: 3px; text-transform: uppercase; letter-spacing: 0.06em; }
+
+  /* ── Legend ── */
+  .legend {
+    display: flex;
+    gap: 16px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-top: 32px;
+    font-size: 11px;
+    color: #475569;
+  }
+  .legend-item { display: flex; align-items: center; gap: 6px; }
+  .legend-dot { width: 10px; height: 10px; border-radius: 50%; }
+
+  /* ── Footer ── */
+  .footer {
+    text-align: center;
+    margin-top: 40px;
+    font-size: 11px;
+    color: #334155;
+  }
+
+  @media (max-width: 700px) {
+    .tools-grid { grid-template-columns: repeat(3, 1fr); }
+    .flow-steps { flex-direction: column; gap: 12px; }
+    .flow-step::after { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Header -->
+<div class="header">
+  <div class="logo">
+    <span class="plane">✈</span>
+    <h1>ThinkMiles</h1>
+  </div>
+  <div class="subtitle">System Architecture</div>
+  <div class="tagline">Award Travel Optimization Platform — Sem 4 Project</div>
+</div>
+
+<!-- Architecture Diagram -->
+<div class="diagram">
+
+  <!-- Layer 1: Frontend -->
+  <div class="layer layer-user">
+    <div class="layer-label">Layer 1 — Frontend (Client)</div>
+    <div class="cards" style="margin-top:8px;">
+      <div class="card">
+        <div class="card-icon">🔐</div>
+        <div class="card-title">Login / Register</div>
+        <div class="card-sub">JWT token issued on success<br>Redirects to /home</div>
+        <span class="tag tag-purple">Next.js /login</span>
+      </div>
+      <div class="card">
+        <div class="card-icon">🏠</div>
+        <div class="card-title">Landing Page</div>
+        <div class="card-sub">Brand info · Stats · Features<br>Personalized greeting</div>
+        <span class="tag tag-purple">Next.js /home</span>
+      </div>
+      <div class="card highlight">
+        <div class="card-icon">💬</div>
+        <div class="card-title">Chatbot Interface</div>
+        <div class="card-sub">State-machine conversation<br>Guided flow + free follow-up<br>Results cards · Date picker · RAG badges</div>
+        <span class="tag tag-purple">Next.js / (chatbot)</span>
+      </div>
+    </div>
+    <div style="margin-top:12px; font-size:11px; color:#4c1d95; background:rgba(139,92,246,0.08); border-radius:8px; padding:8px 12px; display:flex; gap:12px; flex-wrap:wrap;">
+      <span>⚛ React 19 + Next.js 16</span>
+      <span>🎨 Tailwind CSS v4</span>
+      <span>🔒 JWT Cookie Auth (middleware-protected routes)</span>
+      <span>💾 localStorage state persistence</span>
+      <span>🗺 260+ airport IATA lookup map</span>
+    </div>
+  </div>
+
+  <!-- Arrow -->
+  <div class="arrow">
+    <div class="line"></div>
+    <div class="chevron">↓</div>
+    <div class="label">HTTP / REST (JSON)</div>
+    <div class="chevron">↓</div>
+    <div class="line"></div>
+  </div>
+
+  <!-- Layer 2: API -->
+  <div class="layer layer-api">
+    <div class="layer-label">Layer 2 — API Gateway</div>
+    <div style="margin-top:8px;">
+      <div style="font-size:13px; font-weight:700; color:#38bdf8; margin-bottom:10px;">FastAPI (Python) — localhost:8000</div>
+      <div class="cards">
+        <div class="card" style="min-width:120px; flex:0 1 auto; padding:10px 14px;">
+          <div style="font-size:10px; color:#64748b; font-weight:600; text-transform:uppercase; letter-spacing:.06em;">Auth</div>
+          <div style="font-size:11px; color:#e2e8f0; margin-top:4px;">POST /auth/login<br>POST /auth/register</div>
+        </div>
+        <div class="card" style="min-width:120px; flex:0 1 auto; padding:10px 14px;">
+          <div style="font-size:10px; color:#64748b; font-weight:600; text-transform:uppercase; letter-spacing:.06em;">Data</div>
+          <div style="font-size:11px; color:#e2e8f0; margin-top:4px;">GET /routes<br>GET /recommend<br>GET /transfer-partners</div>
+        </div>
+        <div class="card" style="min-width:120px; flex:0 1 auto; padding:10px 14px;">
+          <div style="font-size:10px; color:#64748b; font-weight:600; text-transform:uppercase; letter-spacing:.06em;">Optimization</div>
+          <div style="font-size:11px; color:#e2e8f0; margin-top:4px;">POST /optimize-multi-card<br>POST /explain-optimization</div>
+        </div>
+        <div class="card highlight" style="min-width:120px; flex:0 1 auto; padding:10px 14px; border-color:rgba(245,158,11,0.4);">
+          <div style="font-size:10px; color:#fbbf24; font-weight:600; text-transform:uppercase; letter-spacing:.06em;">Agents ★</div>
+          <div style="font-size:11px; color:#e2e8f0; margin-top:4px;">POST /agent/orchestrate<br>POST /agent/query<br>POST /agent/what-if</div>
+        </div>
+        <div class="card" style="min-width:120px; flex:0 1 auto; padding:10px 14px;">
+          <div style="font-size:10px; color:#64748b; font-weight:600; text-transform:uppercase; letter-spacing:.06em;">Knowledge</div>
+          <div style="font-size:11px; color:#e2e8f0; margin-top:4px;">POST /rag/query</div>
+        </div>
+      </div>
+      <div style="margin-top:10px; font-size:11px; color:#0369a1; background:rgba(14,165,233,0.06); border-radius:8px; padding:8px 12px; display:flex; gap:12px; flex-wrap:wrap;">
+        <span>🛡 JWT Authentication Middleware</span>
+        <span>🌐 CORS Middleware</span>
+        <span>⚡ SQLAlchemy Session Dependency</span>
+        <span>📦 Pydantic Request/Response Models</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Arrow -->
+  <div class="arrow">
+    <div class="line"></div>
+    <div class="chevron">↓</div>
+    <div class="label">Internal Python Calls</div>
+    <div class="chevron">↓</div>
+    <div class="line"></div>
+  </div>
+
+  <!-- Layer 3: Agents -->
+  <div class="layer layer-agents">
+    <div class="layer-label">Layer 3 — Agent Orchestration</div>
+    <div class="cards" style="margin-top:8px; align-items:stretch;">
+
+      <!-- Multi-agent orchestrator -->
+      <div class="orchestrator-box">
+        <div class="title">
+          🤖 Multi-Agent Orchestrator
+          <span class="model-tag">claude-sonnet-4-6</span>
+        </div>
+        <div style="font-size:11px; color:#78716c; margin-bottom:10px;">
+          Claude API with Tool Use — plans, dispatches, and synthesizes results from specialist agents
+        </div>
+        <div class="tools-grid">
+          <div class="tool-chip"><span class="tool-icon">🔍</span>Search Routes</div>
+          <div class="tool-chip"><span class="tool-icon">💳</span>Optimize Cards</div>
+          <div class="tool-chip"><span class="tool-icon">📚</span>Query Knowledge</div>
+          <div class="tool-chip"><span class="tool-icon">🔀</span>What-If Analysis</div>
+          <div class="tool-chip"><span class="tool-icon">📊</span>Points Gap</div>
+        </div>
+      </div>
+
+      <div style="display:flex; flex-direction:column; gap:12px; flex:1; min-width:180px;">
+        <div class="card" style="flex:1;">
+          <div class="card-icon">⚙️</div>
+          <div class="card-title">Rule-Based Orchestrator</div>
+          <div class="card-sub">Keyword-intent routing<br>Explain · Transfer partners<br>Points gap · Optimize</div>
+          <span class="tag tag-blue">Deterministic fallback</span>
+        </div>
+        <div class="card" style="flex:1;">
+          <div class="card-icon">🔀</div>
+          <div class="card-title">What-If Agent</div>
+          <div class="card-sub">Cabin changes · Card restrictions<br>Card comparisons · Affordable filter<br>Regex-based scenario parser</div>
+          <span class="tag tag-amber">Scenario engine</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Arrow -->
+  <div class="arrow">
+    <div class="line"></div>
+    <div class="chevron">↓</div>
+    <div class="label">Service Calls</div>
+    <div class="chevron">↓</div>
+    <div class="line"></div>
+  </div>
+
+  <!-- Layer 4: Services -->
+  <div class="layer layer-services">
+    <div class="layer-label">Layer 4 — Business Logic Services</div>
+    <div class="cards" style="margin-top:8px;">
+      <div class="card">
+        <div class="card-icon">🗺</div>
+        <div class="card-title">Recommendation Service</div>
+        <div class="card-sub">Route-based award search<br>Optional card-program filter<br>Sorted by points required</div>
+        <span class="tag tag-green">recommendation_service.py</span>
+      </div>
+      <div class="card highlight" style="border-color:rgba(16,185,129,0.4);">
+        <div class="card-icon">💡</div>
+        <div class="card-title">Multi-Card Optimizer</div>
+        <div class="card-sub">Cross-program optimization<br>Transfer ratio calculations<br>Affordability · CPP scoring<br>Rank scoring algorithm</div>
+        <span class="tag tag-green">multi_card_optimizer_service.py</span>
+      </div>
+      <div class="card">
+        <div class="card-icon">📝</div>
+        <div class="card-title">Explanation Service</div>
+        <div class="card-sub">Template-based NL explanations<br>Why chosen · Tradeoffs<br>Backup options · Transfer path</div>
+        <span class="tag tag-green">explanation_service.py</span>
+      </div>
+      <div class="card">
+        <div class="card-icon">🧠</div>
+        <div class="card-title">RAG Service</div>
+        <div class="card-sub">Embed query → Pinecone search<br>Two namespaces (knowledge + routes)<br>GPT-4o-mini generation</div>
+        <span class="tag tag-green">rag_service.py</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Arrow -->
+  <div class="arrow">
+    <div class="line"></div>
+    <div class="chevron">↓</div>
+    <div class="label">Read / Write</div>
+    <div class="chevron">↓</div>
+    <div class="line"></div>
+  </div>
+
+  <!-- Layer 5: Data -->
+  <div class="layer layer-data">
+    <div class="layer-label">Layer 5 — Data Stores</div>
+    <div class="cards" style="margin-top:8px;">
+      <div class="db-box">
+        <div class="db-title">
+          <span>🗄</span>
+          <span style="color:#f87171;">SQLite Database</span>
+          <span class="tag tag-red" style="margin-left:auto; font-size:9px;">thinkmiles.db</span>
+        </div>
+        <ul>
+          <li>simulated_award_prices — 62,776 rows</li>
+          <li>transfer_partners — 95 rows (Amex/Chase/Citi)</li>
+          <li>routes — 11,309 unique routes</li>
+          <li>airlines — 22 programs</li>
+          <li>users — JWT auth</li>
+          <li>airports — IATA codes</li>
+        </ul>
+      </div>
+      <div class="db-box">
+        <div class="db-title">
+          <span>📌</span>
+          <span style="color:#f87171;">Pinecone Vector DB</span>
+          <span class="tag tag-red" style="margin-left:auto; font-size:9px;">thinkmiles index</span>
+        </div>
+        <ul>
+          <li>knowledge namespace — 85 vectors</li>
+          <li>&nbsp;&nbsp;└ Transfer partner docs (73)</li>
+          <li>&nbsp;&nbsp;└ Card summaries (4)</li>
+          <li>&nbsp;&nbsp;└ AI strategy tips (8)</li>
+          <li>routes namespace — 45,236 vectors</li>
+          <li>&nbsp;&nbsp;└ Route+cabin summaries</li>
+          <li>Model: text-embedding-3-small (1536d)</li>
+          <li>Metric: cosine similarity</li>
+        </ul>
+      </div>
+      <div class="db-box">
+        <div class="db-title">
+          <span>📂</span>
+          <span style="color:#f87171;">Raw Data (CSV)</span>
+          <span class="tag tag-red" style="margin-left:auto; font-size:9px;">data/processed/</span>
+        </div>
+        <ul>
+          <li>simulated_award_prices.csv</li>
+          <li>transfer_partners_normalized.csv</li>
+          <li>openflights_routes.csv (raw)</li>
+          <li>Ingestion: award_pricing_simulator.py</li>
+          <li>Normalization: normalize_transfer_partners.py</li>
+          <li>Vectorization: rag/ingestion.py</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- Arrow -->
+  <div class="arrow">
+    <div class="line"></div>
+    <div class="chevron">↓</div>
+    <div class="label">External API Calls</div>
+    <div class="chevron">↓</div>
+    <div class="line"></div>
+  </div>
+
+  <!-- Layer 6: External -->
+  <div class="layer layer-ext">
+    <div class="layer-label">Layer 6 — External AI APIs</div>
+    <div class="cards center" style="margin-top:8px;">
+      <div class="card" style="max-width:320px;">
+        <div class="card-icon">🟣</div>
+        <div class="card-title">Anthropic Claude API</div>
+        <div class="card-sub">
+          Model: claude-sonnet-4-6<br>
+          Used for: Multi-agent orchestration<br>
+          Feature: Tool use (parallel agent dispatch)<br>
+          Max tokens: 2,048 · Loops: up to 6
+        </div>
+        <span class="tag tag-slate">Multi-agent brain</span>
+      </div>
+      <div class="card" style="max-width:320px;">
+        <div class="card-icon">🟢</div>
+        <div class="card-title">OpenAI API</div>
+        <div class="card-sub">
+          Embeddings: text-embedding-3-small (1536d)<br>
+          Generation: gpt-4o-mini<br>
+          Used for: RAG pipeline (embed queries + generate answers)<br>
+          Knowledge ingestion (one-time)
+        </div>
+        <span class="tag tag-slate">RAG + embeddings</span>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- Request Flow -->
+<div class="flow-box">
+  <h3>Primary Request Flow — Follow-up Query</h3>
+  <div class="flow-steps">
+    <div class="flow-step">
+      <div class="step-num">1</div>
+      <div class="step-title">User types</div>
+      <div class="step-sub">Follow-up message in chatbot (e.g. "What if I only use Chase?")</div>
+    </div>
+    <div class="flow-step">
+      <div class="step-num">2</div>
+      <div class="step-title">Client routing</div>
+      <div class="step-sub">New search / More results / Points gap handled client-side instantly</div>
+    </div>
+    <div class="flow-step">
+      <div class="step-num">3</div>
+      <div class="step-title">POST /agent/orchestrate</div>
+      <div class="step-sub">Message + route context + balances sent to FastAPI</div>
+    </div>
+    <div class="flow-step">
+      <div class="step-num">4</div>
+      <div class="step-title">Claude plans</div>
+      <div class="step-sub">claude-sonnet-4-6 reads context, selects which tools to call</div>
+    </div>
+    <div class="flow-step">
+      <div class="step-num">5</div>
+      <div class="step-title">Agents execute</div>
+      <div class="step-sub">Optimizer / What-If / RAG / Search run and return data</div>
+    </div>
+    <div class="flow-step">
+      <div class="step-num">6</div>
+      <div class="step-title">Claude synthesizes</div>
+      <div class="step-sub">Results fed back to Claude, final natural-language answer generated</div>
+    </div>
+    <div class="flow-step">
+      <div class="step-num">7</div>
+      <div class="step-title">Frontend renders</div>
+      <div class="step-sub">Result cards OR text answer shown, agent trace chip displayed</div>
+    </div>
+  </div>
+</div>
+
+<!-- Stats -->
+<div class="stats-bar">
+  <div class="stat">
+    <div class="val">62K+</div>
+    <div class="lbl">Award Price Rows</div>
+  </div>
+  <div class="stat">
+    <div class="val">45K+</div>
+    <div class="lbl">Pinecone Vectors</div>
+  </div>
+  <div class="stat">
+    <div class="val">22</div>
+    <div class="lbl">Airline Programs</div>
+  </div>
+  <div class="stat">
+    <div class="val">3</div>
+    <div class="lbl">Card Programs</div>
+  </div>
+  <div class="stat">
+    <div class="val">5</div>
+    <div class="lbl">AI Agent Tools</div>
+  </div>
+  <div class="stat">
+    <div class="val">260+</div>
+    <div class="lbl">Airports Mapped</div>
+  </div>
+  <div class="stat">
+    <div class="val">30/30</div>
+    <div class="lbl">Tests Passing</div>
+  </div>
+  <div class="stat">
+    <div class="val">3</div>
+    <div class="lbl">AI APIs Integrated</div>
+  </div>
+</div>
+
+<!-- Legend -->
+<div class="legend">
+  <div class="legend-item"><div class="legend-dot" style="background:#8b5cf6;"></div> Frontend (Next.js / React)</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#0ea5e9;"></div> API Gateway (FastAPI)</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#f59e0b;"></div> Agent Orchestration</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#10b981;"></div> Business Logic Services</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#ef4444;"></div> Data Stores</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#64748b;"></div> External AI APIs</div>
+</div>
+
+<div class="footer">
+  ThinkMiles — Award Travel Optimization Platform &nbsp;·&nbsp; Sem 4 Project &nbsp;·&nbsp; Built with FastAPI · Next.js · Claude API · OpenAI · Pinecone
+</div>
+
+</body>
+</html>
